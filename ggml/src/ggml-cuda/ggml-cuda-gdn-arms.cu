@@ -14,16 +14,15 @@
 
 #include <cstdlib>                  // getenv / atoi (the two kill switches)
 
-// SSM conv-input fusion: the qkv_mixed MUL_MAT output feeds the last row of an interleaved
-// [conv_kernel_size, channels] conv input (via view nodes and a dim-0 CONCAT); fold the concat into
-// the mmvq epilogue.  Returns the number of nodes to skip (j - i), 0 otherwise.
-// GGML_CUDA_DISABLE_SSM_CONV_IN=1 turns it off.
-int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+thread_local std::unordered_map<const ggml_tensor *, ggml_cuda_conv_state_src> g_conv_state_srcs;
+thread_local std::unordered_set<const ggml_tensor *>                            g_conv_elided_cpys;
+
+bool ggml_cuda_match_conv_input_fusion(const ggml_cgraph * cgraph, const int i, int & j_out, const ggml_tensor *& s0_out) {
     static const bool disable_ssm_conv_in = [] { const char * e = getenv("GGML_CUDA_DISABLE_SSM_CONV_IN"); return e != nullptr && std::atoi(e); }();
-    ggml_tensor * node = cgraph->nodes[i];
+    const ggml_tensor * node = cgraph->nodes[i];
     if (disable_ssm_conv_in || node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
             !ggml_cuda_should_fuse_mul_mat_vec_q(node)) {
-        return 0;
+        return false;
     }
     const int scan_end = std::min(cgraph->n_nodes, i + 8);
     for (int j = i + 1; j < scan_end; ++j) {
@@ -81,15 +80,70 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
         if (!states_ready) {
             continue;
         }
-        ggml_cuda_mm_fusion_args_host fusion_data{};
-        fusion_data.conv_input       = n;
-        fusion_data.conv_states      = s0;
-        fusion_data.conv_kernel_size = cs;
-        ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], node, &fusion_data);
-        return j - i;
+        j_out  = j;
+        s0_out = s0;
+        return true;
     }
-    return 0;
+    return false;
 }
+
+// The CPY that stores conv_input columns 1..cs-1 (conv_state_last) into a contiguous cache row.
+static const ggml_tensor * ggml_cuda_find_conv_state_cpy(const ggml_cgraph * cgraph, const int j_concat) {
+    const ggml_tensor * n  = cgraph->nodes[j_concat];
+    const int64_t       cs = n->ne[0];
+    const int64_t       C  = n->ne[1];
+    const int end = std::min(cgraph->n_nodes, j_concat + 8);
+    for (int k = j_concat + 1; k < end; ++k) {
+        const ggml_tensor * cpy = cgraph->nodes[k];
+        if (cpy->op != GGML_OP_CPY) {
+            continue;
+        }
+        const ggml_tensor * last = cpy->src[0];
+        const ggml_tensor * dst  = cpy->src[1];
+        if (last->op == GGML_OP_VIEW && last->view_src == n && last->view_offs == sizeof(float) &&
+                last->ne[0] == cs - 1 && last->ne[1] == C && last->ne[2] == 1 && last->ne[3] == 1 && last->nb[1] == n->nb[1] &&
+                dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && ggml_nelements(dst) == (cs - 1)*C &&
+                cpy->type == GGML_TYPE_F32 && ggml_node_get_use_count(cgraph, k) == 0 && !(cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return cpy;
+        }
+    }
+    return nullptr;
+}
+
+// SSM conv-input fusion: the qkv_mixed MUL_MAT output feeds the last row of an interleaved
+// [conv_kernel_size, channels] conv input (via view nodes and a dim-0 CONCAT); fold the concat into
+// the mmvq epilogue.  Returns the number of nodes to skip (j - i), 0 otherwise.
+// GGML_CUDA_DISABLE_SSM_CONV_IN=1 turns it off.
+int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    int j = -1;
+    const ggml_tensor * s0 = nullptr;
+    if (!ggml_cuda_match_conv_input_fusion(cgraph, i, j, s0)) {
+        return 0;
+    }
+    const ggml_tensor * n = cgraph->nodes[j];
+    ggml_cuda_mm_fusion_args_host fusion_data{};
+    fusion_data.conv_input       = n;
+    fusion_data.conv_states      = s0;
+    fusion_data.conv_kernel_size = n->ne[0];
+    const auto it = g_conv_state_srcs.find(s0);
+    if (it != g_conv_state_srcs.end()) {
+        // decode form: states read from the cache row, shifted state written to the snapshot slot
+        fusion_data.conv_states           = nullptr;
+        fusion_data.conv_state_src        = it->second.base;
+        fusion_data.conv_state_ids        = it->second.ids;
+        fusion_data.conv_state_row_stride = it->second.row_stride;
+        const ggml_tensor * cpy = ggml_cuda_find_conv_state_cpy(cgraph, j);
+        if (cpy != nullptr) {
+            fusion_data.conv_state_dst = (float *) cpy->src[1]->data;
+            g_conv_elided_cpys.insert(cpy);
+        }
+        g_conv_state_srcs.erase(it);
+    }
+    ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], node, &fusion_data);
+    return j - i;
+}
+
 
 // Fuse the SSM pre-scan chain: conv+silu, l2_norm(q,k) and the gate/beta projections (decode only).
 // One kernel instead of ssm_conv, l2_norm_pair and ssm_gate_beta.  Returns 15 when fused.
