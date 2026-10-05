@@ -294,7 +294,7 @@ static const ggml_tensor * ggml_cuda_find_conv_state_cpy(const ggml_cgraph * cgr
 // launch at the qkv node. Returns z's node index, or -1. z is then written early into a private buffer
 // (ggml_cuda_redirect_early_output), since the graph allocator reuses z's own bytes until z's node.
 static int ggml_cuda_find_mmvq_pair(const ggml_cgraph * cgraph, const int i_qkv, const int i_last_fused) {
-    static const bool enabled = getenv("GGML_CUDA_MULTI_OP") != nullptr;
+    const bool enabled = ggml_cuda_multi_op();
     static const bool dbg = getenv("GGML_CUDA_MULTI_OP_DEBUG") != nullptr;
     const ggml_tensor * qkv = cgraph->nodes[i_qkv];
     if (!enabled || (qkv->src[0]->type != GGML_TYPE_Q6_K && qkv->src[0]->type != GGML_TYPE_IQ4_XS) ||
@@ -378,7 +378,7 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
         ggml_cuda_mmvq_capture cap_qkv, cap_z;
         ggml_cuda_mmvq_set_capture(&cap_qkv);
         ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], qkv_dst, fusion);
-        ggml_cuda_redirect_early_output(const_cast<ggml_cgraph *>(cgraph), z);
+        ggml_cuda_redirect_early_output(const_cast<ggml_cgraph *>(cgraph), i, z);
         ggml_cuda_mmvq_set_capture(&cap_z);
         ggml_cuda_mul_mat_vec_q(ctx, z->src[0], z->src[1], z->src[2], z, nullptr);
         ggml_cuda_mmvq_set_capture(nullptr);
@@ -405,10 +405,8 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
         ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], qkv_dst, fusion);
     }
     if (conv_fused) {
-        // Path F: the gate projections read the same normed input, so they can share the conv launch.
-        static const bool multi_op = getenv("GGML_CUDA_MULTI_OP") != nullptr;
         int g = -1;
-        for (int k = j + 1; multi_op && k < std::min(cgraph->n_nodes - 8, j + 48); ++k) {
+        for (int k = j + 1; ggml_cuda_multi_op() && k < std::min(cgraph->n_nodes - 8, j + 48); ++k) {
             const ggml_tensor * n = cgraph->nodes[k];
             if (n->op == GGML_OP_MUL_MAT && n->src[1] == node->src[1] && (n->flags & GGML_TENSOR_FLAG_COMPUTE)) {
                 g = k;
@@ -416,13 +414,11 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
             }
         }
         mk_gdn_gates_params gates_p;
-        int gates_blocks = 0;
-        if (g >= 0) {
-            // outputs first: the gates are written before their nodes, into private buffers
-            ggml_cuda_redirect_early_output(const_cast<ggml_cgraph *>(cgraph), cgraph->nodes[g + 4]);
-            ggml_cuda_redirect_early_output(const_cast<ggml_cgraph *>(cgraph), cgraph->nodes[g + 8]);
-        }
-        if (g >= 0 && ggml_cuda_gdn_gates_prepare(cgraph, g, gates_p, gates_blocks)) {
+        if (g >= 0 && ggml_cuda_gdn_gates_prepare(cgraph, g, gates_p)) {
+            ggml_cuda_redirect_early_output(const_cast<ggml_cgraph *>(cgraph), i, cgraph->nodes[g + 4]);
+            ggml_cuda_redirect_early_output(const_cast<ggml_cgraph *>(cgraph), i, cgraph->nodes[g + 8]);
+            gates_p.gate = (float *) cgraph->nodes[g + 4]->data;
+            gates_p.beta = (float *) cgraph->nodes[g + 8]->data;
             ggml_cuda_gdn_conv_gates(conv_plan.p, gates_p, ctx.stream());
             for (int k = g; k <= g + 8; ++k) {
                 g_precomputed_nodes.insert(cgraph->nodes[k]);
