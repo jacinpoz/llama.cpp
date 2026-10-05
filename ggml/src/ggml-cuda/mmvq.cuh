@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common.cuh"
 
 #include <cstdlib>   // getenv / atoi: the GDN epilogue's kill switch (static inline below)
