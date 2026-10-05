@@ -294,7 +294,7 @@ static const ggml_tensor * ggml_cuda_find_conv_state_cpy(const ggml_cgraph * cgr
 // launch at the qkv node. Returns z's node index, or -1. z is then written early into a private buffer
 // (ggml_cuda_redirect_early_output), since the graph allocator reuses z's own bytes until z's node.
 static int ggml_cuda_find_mmvq_pair(const ggml_cgraph * cgraph, const int i_qkv, const int i_last_fused) {
-    const bool enabled = ggml_cuda_multi_op();
+    const bool enabled = ggml_cuda_multi_op() && g_verify_gdn_single_stream;
     static const bool dbg = getenv("GGML_CUDA_MULTI_OP_DEBUG") != nullptr;
     const ggml_tensor * qkv = cgraph->nodes[i_qkv];
     if (!enabled || (qkv->src[0]->type != GGML_TYPE_Q6_K && qkv->src[0]->type != GGML_TYPE_IQ4_XS) ||
@@ -384,29 +384,24 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
         ggml_cuda_mmvq_set_capture(nullptr);
         if (ggml_cuda_mmvq_pair_supported(cap_qkv, cap_z)) {
             ggml_cuda_mmvq_launch_pair(cap_qkv, cap_z, ctx.stream());
-            g_precomputed_nodes.insert(z);
-            qkv_done = true;
-        } else if (!cap_qkv.valid && !cap_z.valid) {
-            // neither went through the capturable launcher, so both already ran normally
-            g_precomputed_nodes.insert(z);
-            qkv_done = true;
-        } else if (cap_z.valid && !cap_qkv.valid) {
-            // qkv already ran through another launcher; z was only captured, so run it now
-            ggml_cuda_mul_mat_vec_q(ctx, z->src[0], z->src[1], z->src[2], z, nullptr);
-            g_precomputed_nodes.insert(z);
-            qkv_done = true;
-        } else if (cap_qkv.valid && !cap_z.valid) {
-            // z already ran; qkv was only captured and runs below
-            g_precomputed_nodes.insert(z);
+        } else {
+            // a captured launch did not run
+            if (cap_qkv.valid) {
+                ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], qkv_dst, fusion);
+            }
+            if (cap_z.valid) {
+                ggml_cuda_mul_mat_vec_q(ctx, z->src[0], z->src[1], z->src[2], z, nullptr);
+            }
         }
-        // captured but not pairable: whatever was captured has not run yet; qkv runs below, z stays in place
+        g_precomputed_nodes.insert(z);
+        qkv_done = true;
     }
     if (!qkv_done) {
         ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], qkv_dst, fusion);
     }
     if (conv_fused) {
         int g = -1;
-        for (int k = j + 1; ggml_cuda_multi_op() && k < std::min(cgraph->n_nodes - 8, j + 48); ++k) {
+        for (int k = j + 1; ggml_cuda_multi_op() && g_verify_gdn_single_stream && k < std::min(cgraph->n_nodes - 8, j + 48); ++k) {
             const ggml_tensor * n = cgraph->nodes[k];
             if (n->op == GGML_OP_MUL_MAT && n->src[1] == node->src[1] && (n->flags & GGML_TENSOR_FLAG_COMPUTE)) {
                 g = k;

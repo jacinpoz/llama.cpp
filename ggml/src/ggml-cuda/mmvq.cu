@@ -826,7 +826,7 @@ static thread_local int g_redirect_slot = 0;
 
 // `from` is the current node: t and its views (view_src is always the root) all come after it.
 void ggml_cuda_redirect_early_output(ggml_cgraph * cgraph, int from, ggml_tensor * t) {
-    static std::vector<std::pair<void *, size_t>> buffers[GGML_CUDA_MAX_DEVICES]; // kept: captured graphs keep using them
+    static thread_local std::vector<std::pair<void *, size_t>> buffers[GGML_CUDA_MAX_DEVICES]; // kept: captured graphs keep using them
     const int device = ggml_cuda_get_device();
     const size_t nbytes = ggml_nbytes(t);
     if ((size_t) g_redirect_slot >= buffers[device].size()) {
@@ -1737,7 +1737,7 @@ void ggml_cuda_mul_mat_vec_q(
             get_device_table_id(ggml_cuda_info().devices[ctx.device].cc) == MMVQ_PARAMETERS_RDNA3_0 &&
             dst->ne[1] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1 &&
             dst->ne[0] == GGML_PAD(dst->ne[0], MATRIX_ROW_PADDING) && dst->ne[0]/QK8_1 <= glu_q8_1_max_groups &&
-            ggml_is_contiguous(dst) && dst->view_src == nullptr) {
+            ggml_is_contiguous(dst) && dst->view_src == nullptr && ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == QK8_1) {
         static std::array<unsigned int *, GGML_CUDA_MAX_DEVICES> group_done = {};
         const int id = ggml_cuda_get_device();
         if (group_done[id] == nullptr) {
@@ -3515,7 +3515,7 @@ void ggml_cuda_mmvq_launch_triple(const ggml_cuda_mmvq_capture & a, const ggml_c
 // at q's node all three run as one launch, k and v into private buffers (they are written before their nodes).
 int ggml_cuda_try_mmvq_triple(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
     ggml_tensor * q = cgraph->nodes[i];
-    if (!ggml_cuda_multi_op() || q->op != GGML_OP_MUL_MAT || q->src[0]->type != GGML_TYPE_IQ4_XS || q->ne[1] > MMVQ_MAX_BATCH_SIZE ||
+    if (!ggml_cuda_multi_op() || !g_verify_gdn_single_stream || q->op != GGML_OP_MUL_MAT || q->src[0]->type != GGML_TYPE_IQ4_XS || q->ne[1] > MMVQ_MAX_BATCH_SIZE ||
             q->ne[2] != 1 || q->src[2] != nullptr) {
         return 0;
     }
@@ -3551,8 +3551,7 @@ int ggml_cuda_try_mmvq_triple(ggml_backend_cuda_context & ctx, ggml_cgraph * cgr
     if (ggml_cuda_mmvq_triple_supported(cap[0], cap[1], cap[2])) {
         ggml_cuda_mmvq_launch_triple(cap[0], cap[1], cap[2], ctx.stream());
     } else {
-        // a launch r217 dispatches without an mk_mmvq form (small_m, row loop) was not captured and already ran;
-        // the captured ones run now
+        // a captured launch did not run (a launch without an mk_mmvq form was not captured and ran)
         for (int m = 0; m < 3; ++m) {
             if (cap[m].valid) {
                 ggml_cuda_mul_mat_vec_q(ctx, mm[m]->src[0], mm[m]->src[1], mm[m]->src[2], mm[m], nullptr);
