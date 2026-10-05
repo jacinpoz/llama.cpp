@@ -808,6 +808,61 @@ static bool ggml_cuda_mmvq_cat2_ok(ggml_type type, ggml_type type_b, int cc) {
            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS);
 }
 
+// An output computed before its node goes to a private buffer: the graph allocator may still be using the
+// tensor's own bytes for other tensors until that node. The tensor and its views point at the private buffer
+// for the rest of this evaluation (kernels launched or captured from here on read it) and are restored after.
+static thread_local std::vector<std::pair<ggml_tensor *, void *>> g_redirected;
+static thread_local int g_redirect_slot = 0;
+
+void ggml_cuda_redirect_early_output(ggml_cgraph * cgraph, ggml_tensor * t) {
+    static std::vector<std::pair<void *, size_t>> buffers; // per slot, kept: captured graphs keep using them
+    const size_t nbytes = ggml_nbytes(t);
+    if ((size_t) g_redirect_slot >= buffers.size()) {
+        buffers.emplace_back(nullptr, 0);
+    }
+    auto & buf = buffers[g_redirect_slot++];
+    if (buf.second < nbytes) {
+        GGML_ASSERT(buf.first == nullptr && "early-output buffer size changed for a slot");
+        CUDA_CHECK(cudaMalloc(&buf.first, nbytes));
+        buf.second = nbytes;
+    }
+    char * old_base = (char *) t->data;
+    auto patch = [&](ggml_tensor * v) {
+        if (v == nullptr) {
+            return;
+        }
+        const ggml_tensor * root = v;
+        while (root->view_src != nullptr) {
+            root = root->view_src;
+        }
+        if (root != t && v != t) {
+            return;
+        }
+        for (const auto & r : g_redirected) {
+            if (r.first == v) {
+                return;
+            }
+        }
+        g_redirected.emplace_back(v, v->data);
+        v->data = (char *) buf.first + ((char *) v->data - old_base);
+    };
+    patch(t);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        patch(cgraph->nodes[i]);
+        for (int sidx = 0; sidx < GGML_MAX_SRC; ++sidx) {
+            patch(cgraph->nodes[i]->src[sidx]);
+        }
+    }
+}
+
+void ggml_cuda_restore_early_outputs() {
+    for (auto it = g_redirected.rbegin(); it != g_redirected.rend(); ++it) {
+        it->first->data = it->second;
+    }
+    g_redirected.clear();
+    g_redirect_slot = 0;
+}
+
 static thread_local ggml_cuda_mmvq_capture * g_mmvq_capture = nullptr;
 
 void ggml_cuda_mmvq_set_capture(ggml_cuda_mmvq_capture * cap) {
@@ -3364,4 +3419,103 @@ void ggml_cuda_mmvq_launch_pair(const ggml_cuda_mmvq_capture & a, const ggml_cud
         default: GGML_ABORT("mmvq pair: unsupported pair");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Three independent decode matvecs in one launch: the attention q (+gate) projection (IQ4_XS, one wave per row)
+// and the v and k projections (Q8_0, one 256-thread block per row), all reading the same normed input.
+template <int BLOCK, typename OpA, typename OpB, typename OpC>
+static __global__ void __launch_bounds__(BLOCK, 1) mmvq_triple(
+        const mk_mmvq_params pa, const uint32_t nta, const uint32_t nba,
+        const mk_mmvq_params pb, const uint32_t ntb, const uint32_t nbb,
+        const mk_mmvq_params pc, const uint32_t ntc) {
+    constexpr int la = BLOCK/OpA::threads*OpA::lds_bytes, lb = BLOCK/OpB::threads*OpB::lds_bytes, lc = BLOCK/OpC::threads*OpC::lds_bytes;
+    constexpr int lab = la > lb ? la : lb;
+    __shared__ __align__(16) char lds[(lab > lc ? lab : lc) + 16];
+    auto go = [&](auto op, const mk_mmvq_params & p, const uint32_t nt, const uint32_t blk) {
+        using Op = decltype(op);
+        constexpr int nsub = BLOCK / Op::threads;
+        const int sub   = threadIdx.x / Op::threads;
+        const int local = threadIdx.x % Op::threads;
+        const uint32_t tile = __builtin_amdgcn_readfirstlane(blk*nsub + sub);
+        Op::block(p, tile < nt ? tile : nt - 1, 0, 0, local % WARP_SIZE, __builtin_amdgcn_readfirstlane(local / WARP_SIZE),
+                  tile < nt, lds + sub*Op::lds_bytes);
+    };
+    if (blockIdx.x < nba) {
+        go(OpA{}, pa, nta, blockIdx.x);
+    } else if (blockIdx.x < nba + nbb) {
+        go(OpB{}, pb, ntb, blockIdx.x - nba);
+    } else {
+        go(OpC{}, pc, ntc, blockIdx.x - nba - nbb);
+    }
+}
+
+bool ggml_cuda_mmvq_triple_supported(const ggml_cuda_mmvq_capture & a, const ggml_cuda_mmvq_capture & b, const ggml_cuda_mmvq_capture & c) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    auto one_row = [](const ggml_cuda_mmvq_capture & x) { return x.valid && x.grid_y == 1 && x.grid_z == 1; };
+    return one_row(a) && one_row(b) && one_row(c) && get_device_table_id(cc) == MMVQ_PARAMETERS_RDNA3_0 &&
+           a.variant == mk_mmvq_variant(GGML_TYPE_IQ4_XS, 1, false, true) && a.threads == 32 &&
+           b.variant == mk_mmvq_variant(GGML_TYPE_Q8_0, 1, false, true) && b.threads == 256 &&
+           c.variant == mk_mmvq_variant(GGML_TYPE_Q8_0, 1, false, true) && c.threads == 256;
+}
+
+void ggml_cuda_mmvq_launch_triple(const ggml_cuda_mmvq_capture & a, const ggml_cuda_mmvq_capture & b, const ggml_cuda_mmvq_capture & c,
+        cudaStream_t stream) {
+    mk_mmvq_params pa, pb, pc;
+    memcpy(&pa, a.params, sizeof(pa));
+    memcpy(&pb, b.params, sizeof(pb));
+    memcpy(&pc, c.params, sizeof(pc));
+    constexpr int BLOCK = 256;
+    using OpA = mk_mmvq<BLOCK, GGML_TYPE_IQ4_XS, 1, false, false, 0, true>;
+    using OpQ8 = mk_mmvq<BLOCK, GGML_TYPE_Q8_0, 1, false, false, 0, true>;
+    const uint32_t nba = (a.grid_x + BLOCK/a.threads - 1) / (BLOCK/a.threads);
+    const uint32_t nbb = b.grid_x, nbc = c.grid_x;
+    mmvq_triple<BLOCK, OpA, OpQ8, OpQ8><<<nba + nbb + nbc, BLOCK, 0, stream>>>(pa, a.grid_x, nba, pb, b.grid_x, nbb, pc, c.grid_x);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Path F: the attention q (IQ4_XS) projection and the k and v (Q8_0) projections read the same normed input;
+// at q's node all three run as one launch, k and v into private buffers (they are written before their nodes).
+int ggml_cuda_try_mmvq_triple(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    static const bool enabled = getenv("GGML_CUDA_MULTI_OP") != nullptr;
+    ggml_tensor * q = cgraph->nodes[i];
+    if (!enabled || q->op != GGML_OP_MUL_MAT || q->src[0]->type != GGML_TYPE_IQ4_XS || q->ne[1] != 1 || q->src[2] != nullptr) {
+        return 0;
+    }
+    ggml_tensor * kv[2] = { nullptr, nullptr };
+    int n_kv = 0;
+    for (int k = i + 1; k < std::min(cgraph->n_nodes, i + 24) && n_kv < 2; ++k) {
+        ggml_tensor * n = cgraph->nodes[k];
+        if (n->op == GGML_OP_MUL_MAT && n->src[1] == q->src[1] && (n->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            if (n->src[0]->type != GGML_TYPE_Q8_0 || n->ne[1] != 1 || n->src[2] != nullptr) {
+                return 0;
+            }
+            kv[n_kv++] = n;
+        }
+    }
+    if (n_kv != 2 || !ggml_cuda_should_fuse_mul_mat_vec_q(q)) {
+        return 0;
+    }
+    ggml_cuda_redirect_early_output(cgraph, kv[0]);
+    ggml_cuda_redirect_early_output(cgraph, kv[1]);
+    ggml_cuda_mmvq_capture cap[3];
+    ggml_tensor * mm[3] = { q, kv[0], kv[1] };
+    for (int m = 0; m < 3; ++m) {
+        ggml_cuda_mmvq_set_capture(&cap[m]);
+        ggml_cuda_mul_mat_vec_q(ctx, mm[m]->src[0], mm[m]->src[1], mm[m]->src[2], mm[m], nullptr);
+    }
+    ggml_cuda_mmvq_set_capture(nullptr);
+    if (ggml_cuda_mmvq_triple_supported(cap[0], cap[1], cap[2])) {
+        ggml_cuda_mmvq_launch_triple(cap[0], cap[1], cap[2], ctx.stream());
+    } else {
+        // a launch r217 dispatches without an mk_mmvq form (small_m, row loop) was not captured and already ran;
+        // the captured ones run now
+        for (int m = 0; m < 3; ++m) {
+            if (cap[m].valid) {
+                ggml_cuda_mul_mat_vec_q(ctx, mm[m]->src[0], mm[m]->src[1], mm[m]->src[2], mm[m], nullptr);
+            }
+        }
+    }
+    g_precomputed_nodes.insert(kv[0]);
+    g_precomputed_nodes.insert(kv[1]);
+    return -1;
 }
