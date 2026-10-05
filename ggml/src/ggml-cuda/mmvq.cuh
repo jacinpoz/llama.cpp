@@ -157,3 +157,17 @@ struct mmvq_gdn_epi_m {
 int  mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
                        const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m);
 void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
+
+// Path F: run independent matvecs over the same input as one launch. While a capture is set, the ksplit
+// launcher stores its params instead of launching; ggml_cuda_mmvq_launch_pair then runs two captures together.
+struct ggml_cuda_mmvq_capture {
+    bool     valid = false;
+    int      variant = 0;
+    uint32_t grid_x = 0, grid_y = 0, grid_z = 0;
+    uint32_t threads = 0;
+    alignas(16) unsigned char params[512];
+};
+
+void ggml_cuda_mmvq_set_capture(ggml_cuda_mmvq_capture * cap); // nullptr: launch normally again
+bool ggml_cuda_mmvq_pair_supported(const ggml_cuda_mmvq_capture & a, const ggml_cuda_mmvq_capture & b);
+void ggml_cuda_mmvq_launch_pair(const ggml_cuda_mmvq_capture & a, const ggml_cuda_mmvq_capture & b, cudaStream_t stream);

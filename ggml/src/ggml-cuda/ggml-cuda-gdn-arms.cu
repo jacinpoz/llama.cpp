@@ -11,6 +11,7 @@
                                     // the table-id enum + host selector, mmvq_gdn_epi_{type,m,find,log}
 #include "mmvq-rdna.cuh"            // mmvq_rdna3_0_small_m_weight (self-contained; needs the enum from mmvq.cuh)
 #include "ggml-cuda-gdn-arms.cuh"
+#include "ggml-cuda-try-fuse.cuh"
 
 #include <cstdlib>                  // getenv / atoi (the two kill switches)
 
@@ -110,6 +111,55 @@ static const ggml_tensor * ggml_cuda_find_conv_state_cpy(const ggml_cgraph * cgr
     return nullptr;
 }
 
+// Path F: the GDN z projection reads the same normed input as the qkv projection, so both can run as one
+// launch at the qkv node. Returns z's node index, or -1. z is then written early, so no node in between may
+// touch z's output bytes or write z's input (the graph allocator reuses buffers).
+static int ggml_cuda_find_mmvq_pair(const ggml_cgraph * cgraph, const int i_qkv, const int i_last_fused) {
+    static const bool enabled = getenv("GGML_CUDA_MULTI_OP") != nullptr;
+    static const bool dbg = getenv("GGML_CUDA_MULTI_OP_DEBUG") != nullptr;
+    const ggml_tensor * qkv = cgraph->nodes[i_qkv];
+    if (!enabled || (qkv->src[0]->type != GGML_TYPE_Q6_K && qkv->src[0]->type != GGML_TYPE_IQ4_XS) ||
+            qkv->ne[1] != 1 || qkv->src[2] != nullptr) {
+        if (dbg && enabled) { fprintf(stderr, "mmvq pair: qkv %s rejected (type %s, ne1 %lld)\n", qkv->name, ggml_type_name(qkv->src[0]->type), (long long) qkv->ne[1]); }
+        return -1;
+    }
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+            return false;
+        }
+        const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    const int end = std::min(cgraph->n_nodes, i_last_fused + 48);
+    for (int k = i_qkv + 1; k < end; ++k) {
+        const ggml_tensor * z = cgraph->nodes[k];
+        if (z->op != GGML_OP_MUL_MAT || z->src[1] != qkv->src[1]) {
+            continue;
+        }
+        // the small alpha/beta gate projections read the same input; keep looking for z
+        if (z->src[0]->type != GGML_TYPE_IQ4_XS || z->ne[1] != 1 || z->src[2] != nullptr ||
+                (z->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        for (int m = i_qkv + 1; m < k; ++m) {
+            const ggml_tensor * n = cgraph->nodes[m];
+            if (overlaps(n, z) || overlaps(n, z->src[1])) {
+                if (dbg) { fprintf(stderr, "mmvq pair: %s blocked by node %d %s (%s)\n", z->name, m, n->name, ggml_op_name(n->op)); }
+                return -1;
+            }
+            for (int sidx = 0; sidx < GGML_MAX_SRC; ++sidx) {
+                if (overlaps(n->src[sidx], z)) {
+                    if (dbg) { fprintf(stderr, "mmvq pair: %s blocked by src of node %d %s\n", z->name, m, n->name); }
+                    return -1;
+                }
+            }
+        }
+        return k;
+    }
+    if (dbg) { fprintf(stderr, "mmvq pair: no z found after %s (searched to %d)\n", qkv->name, end); }
+    return -1;
+}
+
 // SSM conv-input fusion: the qkv_mixed MUL_MAT output feeds the last row of an interleaved
 // [conv_kernel_size, channels] conv input (via view nodes and a dim-0 CONCAT); fold the concat into
 // the mmvq epilogue.  Returns the number of nodes to skip (j - i), 0 otherwise.
@@ -139,6 +189,37 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
             g_conv_elided_cpys.insert(cpy);
         }
         g_conv_state_srcs.erase(it);
+    }
+    const int k_z = ggml_cuda_find_mmvq_pair(cgraph, i, j);
+    if (k_z >= 0) {
+        ggml_tensor * z = cgraph->nodes[k_z];
+        ggml_cuda_mmvq_capture cap_qkv, cap_z;
+        ggml_cuda_mmvq_set_capture(&cap_qkv);
+        ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], node, &fusion_data);
+        ggml_cuda_mmvq_set_capture(&cap_z);
+        ggml_cuda_mul_mat_vec_q(ctx, z->src[0], z->src[1], z->src[2], z, nullptr);
+        ggml_cuda_mmvq_set_capture(nullptr);
+        if (ggml_cuda_mmvq_pair_supported(cap_qkv, cap_z)) {
+            ggml_cuda_mmvq_launch_pair(cap_qkv, cap_z, ctx.stream());
+            g_precomputed_nodes.insert(z);
+            return j - i;
+        }
+        if (!cap_qkv.valid && !cap_z.valid) {
+            // neither went through the capturable launcher, so both already ran normally
+            g_precomputed_nodes.insert(z);
+            return j - i;
+        }
+        if (cap_z.valid && !cap_qkv.valid) {
+            // qkv already ran through another launcher; z was only captured, so run it now
+            ggml_cuda_mul_mat_vec_q(ctx, z->src[0], z->src[1], z->src[2], z, nullptr);
+            g_precomputed_nodes.insert(z);
+            return j - i;
+        }
+        if (cap_qkv.valid && !cap_z.valid) {
+            // z already ran; qkv was only captured and runs below
+            g_precomputed_nodes.insert(z);
+        }
+        // captured but not pairable: whatever was captured has not run yet; qkv runs below, z stays in place
     }
     ggml_cuda_mul_mat_vec_q(ctx, node->src[0], node->src[1], node->src[2], node, &fusion_data);
     return j - i;
