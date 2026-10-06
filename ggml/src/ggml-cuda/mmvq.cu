@@ -813,6 +813,12 @@ bool ggml_cuda_multi_op() {
     return enabled;
 }
 
+// GGML_CUDA_MMVQ_RDNA3_OURS=1: where r383 and the r217 stack both set a gfx1100 rows-per-block value, take the r217 one.
+static bool ggml_cuda_mmvq_rdna3_ours() {
+    static const bool enabled = getenv("GGML_CUDA_MMVQ_RDNA3_OURS") != nullptr && atoi(getenv("GGML_CUDA_MMVQ_RDNA3_OURS")) != 0;
+    return enabled;
+}
+
 static bool ggml_cuda_fuse_debug() {
     static const bool enabled = getenv("GGML_CUDA_FUSE_DEBUG") != nullptr;
     return enabled;
@@ -1252,6 +1258,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 // shapes keep one row per block, as do weights too short to fill the GPU.
                 // (Only instantiated where a multi-row block exists: HIP builds, 2..8 columns.)
 #if defined(GGML_USE_HIP)
+                constexpr int c_rpb_ours = calc_rows_per_block_weight_rdna3_ours(type, c_ncols_dst);
+                if constexpr (c_rpb_ours > 0 &&
+                              c_rpb_ours != calc_rows_per_block_weight(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA3_0, false, 1)) {
+                    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ggml_cuda_mmvq_rdna3_ours() &&
+                        (c_rpb_ours == 1 || (nrows_x % c_rpb_ours == 0 && nrows_x >= c_rpb_ours * GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS))) {
+                        if (long_k) {
+                            launch_ksplit_sm(ncols_tag, std::integral_constant<int, c_rpb_ours>{}, std::true_type{});
+                        } else {
+                            launch_ksplit_sm(ncols_tag, std::integral_constant<int, c_rpb_ours>{}, std::false_type{});
+                        }
+                        return;
+                    }
+                }
                 constexpr int c_rpb_weight = calc_rows_per_block_weight(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA4, false, 1);
                 if constexpr (c_rpb_weight > 1) {
                     // the rows the launch will actually use (Q8_0 short-K: 8-warp blocks take fewer rows;

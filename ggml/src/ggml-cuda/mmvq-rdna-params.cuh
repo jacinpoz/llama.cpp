@@ -82,6 +82,24 @@ static constexpr __host__ __device__ bool mmvq_decode_grid_loop_type(ggml_type t
 #ifndef GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB
 #define GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB 2
 #endif
+// gfx1100 rows per block from the r217 stack, 0 where it sets none.  calc_rows_per_block_weight takes it only where the
+// rules below set nothing; GGML_CUDA_MMVQ_RDNA3_OURS=1 makes the launcher prefer it where both set a value.
+// gfx1100, K = 6144, n = 5: Q6_K 45.6 -> 39.5 us and IQ4_XS 23.5 -> 18.5 us at 2 rows; MTP verify +2.1%.
+// IQ4_XS at 8 columns would overflow the megakernel's LDS budget.
+static constexpr __host__ __device__ int calc_rows_per_block_weight_rdna3_ours(ggml_type type, int ncols_dst) {
+    if (ncols_dst < 2 || ncols_dst > MMVQ_MAX_BATCH_SIZE) {
+        return 0;
+    }
+    switch (type) {
+        case GGML_TYPE_Q6_K:
+            return 2;
+        case GGML_TYPE_IQ4_XS:
+            return ncols_dst <= 7 ? 2 : 1;
+        default:
+            return 0;
+    }
+}
+
 static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type type, int ncols_dst, int table_id, bool small_k, int nwarps) {
     if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q4_K && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
         return GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB;
@@ -132,6 +150,9 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type ty
             default:
                 return rpb_max;
         }
+    }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && calc_rows_per_block_weight_rdna3_ours(type, ncols_dst) > 0) {
+        return calc_rows_per_block_weight_rdna3_ours(type, ncols_dst);
     }
     return calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
 }
