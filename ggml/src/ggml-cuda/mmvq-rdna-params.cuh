@@ -84,9 +84,9 @@ static constexpr __host__ __device__ bool mmvq_decode_grid_loop_type(ggml_type t
 #endif
 // gfx1100 rows per block from the r217 stack, 0 where it sets none.  calc_rows_per_block_weight takes it only where the
 // rules below set nothing; GGML_CUDA_MMVQ_RDNA3_OURS=1 makes the launcher prefer it where both set a value.
-// gfx1100, K = 6144, n = 5: Q6_K 45.6 -> 39.5 us and IQ4_XS 23.5 -> 18.5 us at 2 rows; MTP verify +2.1%.
-// IQ4_XS at 8 columns would overflow the megakernel's LDS budget.
-// Q4_0 (the MTP layer) and Q8_0 gain at every width, decode included (K = 5120 Q4_0, n = 1: 44 -> 28 us; MTP +0.36%).
+// gfx1100 at 2 rows, K = 6144, n = 5: Q6_K 45.6 -> 39.5 us, IQ4_XS 23.5 -> 18.5 us (MTP verify +2.1%).
+// Q4_0 (the MTP layer) gains at every width, decode included (K = 5120, n = 1: 44 -> 28 us; MTP +0.36%).
+// IQ4_XS, Q4_0 and Q8_0 at 8 columns would overflow the megakernel's LDS budget.
 static constexpr __host__ __device__ int calc_rows_per_block_weight_rdna3_ours(ggml_type type, int ncols_dst) {
     if (ncols_dst < 1 || ncols_dst > MMVQ_MAX_BATCH_SIZE) {
         return 0;
@@ -96,8 +96,9 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight_rdna3_ours(g
             return ncols_dst >= 2 ? 2 : 0;
         case GGML_TYPE_IQ4_XS:
             return ncols_dst >= 2 ? (ncols_dst <= 7 ? 2 : 1) : 0;
-        case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
+            return ncols_dst >= 2 && ncols_dst <= 7 ? 2 : 0;
+        case GGML_TYPE_Q4_0:
             return ncols_dst <= 7 ? 2 : 0;
         default:
             return 0;
