@@ -91,7 +91,7 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight_rdna3_ours(g
     }
     switch (type) {
         case GGML_TYPE_Q6_K:
-            return ncols_dst >= 2 ? 2 : 0;
+            return 2;
         case GGML_TYPE_IQ4_XS:
             return ncols_dst >= 2 ? (ncols_dst <= 7 ? 2 : 1) : 0;
         case GGML_TYPE_Q8_0:
