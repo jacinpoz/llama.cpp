@@ -34,6 +34,7 @@ public:
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                  uint32_t   n_rs_batch,
+                     bool   rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */

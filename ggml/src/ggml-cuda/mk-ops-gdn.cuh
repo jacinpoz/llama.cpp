@@ -312,6 +312,24 @@ struct mk_gdn_qk_norm {
     }
 };
 
+// rs_replay: the pending tokens of the last ubatch, run before the new ones (see ggml_gated_delta_net_ext)
+struct mk_gdn_replay {
+    const float   * pk;                // [S_v, H_k, n_pend, n_seqs]
+    const float   * pv;                // [S_v, H, n_pend, n_seqs]
+    const float   * pgb;               // [g0, H, 2*n_pend, n_seqs], the gates then the betas
+    const int32_t * n_rep;             // [n_seqs]
+    int64_t         sk1, sk2, sk3;     // head, token and seq strides in floats
+    int64_t         sv1, sv2, sv3;
+    int64_t         sg1, sg2, sg3;
+    int             n_pend;
+    int             keep;              // write the state after the replay, not the final one
+
+    // optional (scalar gate only): store the k, v, g, beta of the new tokens into the pending rows (the fused cpys)
+    float         * st[4];
+    int64_t         st2[4];            // token stride in floats
+    int64_t         st3[4];            // seq stride in floats
+};
+
 // MK_OP_GDN_STEP: the sequential gated delta rule (gated_delta_net_cuda) with the state read in place.
 // One warp per state column, 4 columns per tile. tile = (sequence*n_col_groups + col_group)*H + head.
 // variant bit 0: keep the last K per-token states (keep_rs_t).
@@ -341,6 +359,7 @@ struct mk_gdn_step_params {
     float         * state_pre;         // nullptr: none. Receives the input state (the pre-batch rollback slot).
     const mk_launch_params * launch;
     int             beta_sigmoid;      // beta holds the pre-sigmoid value (the UNARY(sigmoid) node was fused in)
+    mk_gdn_replay   rep;               // read only by the replay instantiation
 };
 
 static constexpr int mk_gdn_step_warps = 4;
@@ -352,7 +371,7 @@ static constexpr __device__ int mk_gdn_step_warp_size() {
 
 // tid is the thread's linear index within the tile (the standalone kernel uses a 2D block).
 // Each warp owns ncols adjacent columns, with the same per-column arithmetic for any ncols.
-template <int S_v, bool KDA, bool keep_rs_t, int ncols>
+template <int S_v, bool KDA, bool keep_rs_t, int ncols, bool replay = false>
 static __device__ __forceinline__ void mk_gdn_step_tile(const mk_gdn_step_params & p, const uint32_t h_idx,
         const uint32_t col_group, const uint32_t sequence, const int tid) {
     constexpr int warp_size = mk_gdn_step_warp_size<S_v>();
@@ -404,6 +423,65 @@ static __device__ __forceinline__ void mk_gdn_step_tile(const mk_gdn_step_params
         }
     }
 
+    if constexpr (replay) {
+        const mk_gdn_replay & rp = p.rep;
+
+        const int     n_r = rp.n_rep[sequence];
+        const float * pk  = rp.pk  + sequence * rp.sk3 + iq1   * rp.sk1;
+        const float * pv  = rp.pv  + sequence * rp.sv3 + h_idx * rp.sv1;
+        const float * pgb = rp.pgb + sequence * rp.sg3 + h_idx * rp.sg1;
+
+        for (int t = 0; t < n_r; t++) {
+            const float * k_t      = pk + t * rp.sk2;
+            const float * v_t      = pv + t * rp.sv2;
+            const float * g_t      = pgb + t * rp.sg2;
+            const float   beta_val = pgb[(rp.n_pend + t) * rp.sg2];
+
+            float k_reg[rows_per_lane];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r] = k_t[r * warp_size + lane];
+            }
+
+            float g_reg[KDA ? rows_per_lane : 1];
+            if constexpr (KDA) {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    g_reg[r] = expf(g_t[r * warp_size + lane]);
+                }
+            } else {
+                g_reg[0] = expf(*g_t);
+            }
+
+            // same arithmetic as the token loop below, so a replayed state matches the first pass bit for bit
+#pragma unroll
+            for (int c = 0; c < ncols; c++) {
+                const int col = col0 + c;
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard += (KDA ? g_reg[r] : 1.0f) * s_shard[c][r] * k_reg[r];
+                }
+                const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
+                const float delta_col = (v_t[col] - (KDA ? 1.0f : g_reg[0]) * kv_col) * beta_val;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[c][r] = g_reg[KDA ? r : 0] * s_shard[c][r] + k_reg[r] * delta_col;
+                }
+            }
+        }
+
+        if (rp.keep) {
+#pragma unroll
+            for (int c = 0; c < ncols; c++) {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    state[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                }
+            }
+        }
+    }
+
     for (int t = 0; t < n_tokens; t++) {
         const float * q_t = p.q + iq3 * p.sq3 + t * p.sq2 + iq1 * p.sq1;
         const float * k_t = p.k + iq3 * p.sq3 + t * p.sq2 + iq1 * p.sq1;
@@ -423,6 +501,31 @@ static __device__ __forceinline__ void mk_gdn_step_tile(const mk_gdn_step_params
             const int i = r * warp_size + lane;
             k_reg[r] = k_t[i];
             q_reg[r] = q_t[i];
+        }
+
+        if constexpr (replay && !KDA) {
+            const mk_gdn_replay & rp = p.rep;
+            if (rp.st[0] != nullptr) {
+                // one warp per k head writes k, each column its v
+                const bool first = col_group == 0 && tid < warp_size;
+                if (first && h_idx < p.neqk1_magic.z) {
+                    float * dk = rp.st[0] + sequence * rp.st3[0] + t * rp.st2[0] + h_idx * S_v;
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        dk[r * warp_size + lane] = k_reg[r];
+                    }
+                }
+                if (lane == 0) {
+#pragma unroll
+                    for (int c = 0; c < ncols; c++) {
+                        rp.st[1][sequence * rp.st3[1] + t * rp.st2[1] + h_idx * S_v + col0 + c] = v_t[col0 + c];
+                    }
+                }
+                if (first && lane == 0) {
+                    rp.st[2][sequence * rp.st3[2] + t * rp.st2[2] + h_idx] = *g_t;
+                    rp.st[3][sequence * rp.st3[3] + t * rp.st2[3] + h_idx] = beta_val;
+                }
+            }
         }
 
         float g_reg[KDA ? rows_per_lane : 1];
@@ -516,6 +619,9 @@ static __device__ __forceinline__ void mk_gdn_step_tile(const mk_gdn_step_params
     }
 
     if constexpr (!keep_rs_t) {
+        if (replay && p.rep.keep) {
+            return;
+        }
 #pragma unroll
         for (int c = 0; c < ncols; c++) {
 #pragma unroll

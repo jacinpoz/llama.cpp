@@ -672,7 +672,7 @@ static bool mk_match_gdn_layer(mk_walker & w, const ggml_tensor * x, ggml_tensor
     MK_TAKE(gdn, GGML_OP_GATED_DELTA_NET, "gated delta net");
     MK_CHECK(mk_root(gdn->src[0]) == qs && mk_root(gdn->src[1]) == ks && mk_root(gdn->src[2]) == silu &&
         mk_root(gdn->src[3]) == a_mul && mk_root(gdn->src[4]) == b_sig && mk_root(gdn->src[5]) == state &&
-        gdn->src[2]->ne[3] == 1, "gated delta net wiring");
+        gdn->src[2]->ne[3] == 1 && gdn->src[6] == nullptr, "gated delta net wiring (no rs_replay)");
     MK_TAKE(scpy, GGML_OP_CPY, "state snapshot");
     MK_CHECK(mk_root(scpy->src[0]) == gdn && mk_root(scpy->src[1])->op == GGML_OP_NONE, "state snapshot wiring");
     w.push(MK_HOP_GDN_STEP, { gdn, scpy, gdn->src[0], gdn->src[1], gdn->src[2], gdn->src[3], gdn->src[4], state, scpy->src[1] });
