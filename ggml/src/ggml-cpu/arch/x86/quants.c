@@ -700,6 +700,7 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 // NOTE (r328 R12): upstream's Q2_0 AVX2 helper trio (q2_0_unpack_32_avx2 / q2_0_dot_32_avx2 /
 // q2_0_acc_block_avx2) is NOT carried.  The merged ggml_vec_dot_q2_0_q8_0 below is the delivery's (block 12's
+// 4x4-transpose form, whose float combination is spelled out through q2_0_mul_add so it stays bit-identical to
 // ggml_vec_dot_q2_0_q8_0_generic), and upstream's trio is referenced by nothing else in this file.  If upstream's
 #if defined(__AVX2__)
 // acc + a*b as two roundings, like the generic code compiles (GCC does not contract the scalar builtins), so the
@@ -727,6 +728,7 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     // Each Q2_0 half block (8 bytes, 32 two-bit weights) meets one Q8_0 block. Lane l takes bytes 4l..4l+3: the
     // 32-bit element e holds them shifted right by 2e, so after & 3 byte b of element e is field e of byte 4l+b,
     // i.e. weight 4(4l+b)+e; the Q8_0 bytes get the same 4x4 transpose per lane. The integer sums are exact, and
+    // the float combination below is written exactly as in ggml_vec_dot_q2_0_q8_0_generic: bit-identical results.
     const __m256i rep    = _mm256_setr_epi8(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
                                             4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7);
     const __m256i ytr    = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
@@ -736,12 +738,16 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i ones8  = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
 
+    float sumf = 0.0f;
 
     for (int i = 0; i < nb; i++) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
 
+        float sumi = 0.0f;
 
         for (int k = 0; k < 2; k++) {
             const block_q8_0 * GGML_RESTRICT yb = &y[i * 2 + k];
+            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
 
             int64_t q8;
             memcpy(&q8, &x[i].qs[k * 8], sizeof(q8));
@@ -752,6 +758,7 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             const __m256i p16 = _mm256_sub_epi16(_mm256_maddubs_epi16(qv, yv), _mm256_maddubs_epi16(ones8, yv));
             const int sumi_block = hsum_i32_8(_mm256_madd_epi16(p16, ones16));
 
+            sumi = q2_0_mul_add(sumi, d1, (float) sumi_block);
         }
 
         sumf = q2_0_mul_add(sumf, d0, sumi);

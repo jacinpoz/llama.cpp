@@ -5641,6 +5641,8 @@ struct ggml_tensor * ggml_flash_attn_qsa(
         struct ggml_tensor  * v,
         struct ggml_tensor  * idx,
         struct ggml_tensor  * mask,
+        float                 scale,
+        float                 logit_softcap,
         struct ggml_tensor  * cell_vis,
         struct ggml_tensor  * q_vis) {
     GGML_ASSERT(ggml_can_mul_mat(k, q));
@@ -5679,6 +5681,7 @@ struct ggml_tensor * ggml_flash_attn_qsa(
     int64_t ne[4] = { v->ne[0], q->ne[2], q->ne[1], q->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
+    float params[] = { scale, logit_softcap };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_FLASH_ATTN_QSA;
@@ -5926,10 +5929,17 @@ struct ggml_tensor * ggml_indexer_score(
         struct ggml_tensor  * w,
         struct ggml_tensor  * bias,
         int                   r,
+        float                 eps,
         int                   n_dims,
         const int           * sections,
         int                   mode,
         int                   n_ctx_orig,
+        float                 freq_base,
+        float                 freq_scale,
+        float                 ext_factor,
+        float                 attn_factor,
+        float                 beta_fast,
+        float                 beta_slow,
         struct ggml_tensor  * pool,
         struct ggml_tensor  * rng) {
     GGML_ASSERT(ggml_indexer_key_type_supported(k->type));
@@ -5999,10 +6009,17 @@ struct ggml_tensor * ggml_indexer_fill(
         struct ggml_tensor  * rng,
         struct ggml_tensor  * pool,
         int                   r,
+        float                 eps,
         int                   n_dims,
         const int           * sections,
         int                   mode,
         int                   n_ctx_orig,
+        float                 freq_base,
+        float                 freq_scale,
+        float                 ext_factor,
+        float                 attn_factor,
+        float                 beta_fast,
+        float                 beta_slow) {
     GGML_ASSERT(ggml_indexer_key_type_supported(k->type));
     GGML_ASSERT(blk_cells->type == GGML_TYPE_I32);
     GGML_ASSERT(blk_pos->type  == GGML_TYPE_I32);
@@ -7147,6 +7164,7 @@ struct ggml_tensor * ggml_hc_mix(
         struct ggml_tensor  * w_up,
         struct ggml_tensor  * w_inject,
         int64_t               hc,
+        float                 eps) {
     GGML_ASSERT(x->type        == GGML_TYPE_F32);
     GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
     // Q8_0 down/up (inject F32 or Q8_0), or BF16 down/up/inject (Flash-Next GSQ-RCO keeps the hc weights in BF16)

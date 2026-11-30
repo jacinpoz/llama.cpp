@@ -3101,6 +3101,7 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t hc_lr   = node->src[2]->ne[1];
                         const int64_t hc_dim  = node->src[0]->ne[0] * hc;
                         const int64_t per_thread = 2*hc_dim + hc_lr;
+                        cur = per_thread * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_COUNT:
                     {
