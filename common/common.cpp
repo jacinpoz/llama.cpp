@@ -1346,6 +1346,7 @@ static common_draft_reserve common_draft_reserve_derive(const common_params & pa
     // the arena for a draft that is not windowed at all.
     // The window predicate is the CACHE's own geometry function, not the bare policy: with `--kv-unified` a
     // window can be declined for the sequence count (issue #264), and a reserve derived from a window the
+    // cache did not take would under-charge the draft's KV.
     //
     // The ubatch passed in has to be the DRAFT context's, not the target's `-ub`: `MTP_DRAFT_N_UBATCH` caps it
     // at 512 (TODO #42), and the window keeps `win + one batch` cells -- so reading the target's `-ub` sized the
@@ -1562,6 +1563,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 // measured there from the free VRAM.  They must NOT be charged to the slab's reserve a
                 // second time.  What still arrives AFTER the slab is the draft CONTEXT: its KV cache
                 // (which follows the layer placement, so it can sit entirely on one device), the 512 MiB
+                // narrow-2 compute region (mapped from the slab's VA spare) and the load/steady slack.
                 // Charging the whole KV to each device is the safe, bounded direction: the field draft's
                 // KV is 431 MiB total, so at most (n-1)/n of it is unused on a device.  (The old equal
                 // `1/n` split assumed the weights and KV were shared evenly; a 1-layer draft is placed as
@@ -1597,6 +1599,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     }
 
     // a DFlash draft turns on the extraction of some target layers' inputs when it attaches, after this context and its
+    // warm-up: take those layers from the draft's GGUF now, so the first graph reserve already sizes the compute
     // buffers for them (otherwise they are freed and allocated again, larger, at the first request)
     if (preload_draft && params.speculative.has_dft() && params.speculative.uses_dft() && std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK; })) {
@@ -1617,6 +1620,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
+    // wip/slab-transient-absorption (step 4): load the draft MODEL now, BEFORE the target context.  The
     // slab is created inside `llama_init_from_model` and sizes itself from the free VRAM it measures, so
     // with the draft's weights already resident their per-device (asymmetric) footprint is MEASURED rather
     // than predicted -- the term the equal-split reserve got wrong (a 1-layer draft lands as a whole layer
@@ -1648,7 +1652,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     //
     // **The clamp is applied AFTER the context, on the arena's real state (TODO #96).**
     // `llama_model_moe_cache_band()` answers from `moe_cache_enabled()`, and the arena is only ARMED at
+    // model load: the movable-boundary slab is created (or it declines) at the first compute-buffer
     // allocation, which is inside `llama_init_from_model` (its widest reserve), and a decline there calls
+    // `moe_cache_disable_streaming()`.  Clamping on the model-load answer therefore clamped configs that
     // run the stock streaming path with NO arena -- exactly the class in the issue #214 report
     // (`the movable-boundary slab does NOT fit` + `moe_cache_disable_streaming`) -- and that cost the
     // copy-heavy win the wide draft gives off the arena (2x R9700 control: 67.6 wide vs 52.2 capped t/s).
@@ -2137,6 +2143,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 // Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
 // llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
 // registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
+// the bench tools load the model themselves and never call it.
 static void common_apply_backend_options(const common_params & params) {
     if (params.wmma_verify == 0) {
         return;
@@ -2200,6 +2207,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    // upstream's explicit --load-mtp (post-base, #14891) OR our adaptive/MTP type detection
     mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
 
     return mparams;

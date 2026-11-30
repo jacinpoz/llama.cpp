@@ -1019,6 +1019,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             break;
     }
 
+    // The RDNA2 tile kernel's unchecked last-tile load can read up to nbatch_fa - 1 rows past an
     // operand, so on RDNA2 the converted F16 scratch reserves a guard tail after each one (see
     // ggml_cuda_flash_attn_ext_get_f16_extra_data).  Every other backend keeps its allocation.
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =

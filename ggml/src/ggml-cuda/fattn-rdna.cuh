@@ -500,6 +500,7 @@ static inline int ggml_cuda_fattn_band_passes_band(const int gqa_ratio) {
     return (gqa_ratio + 7) / 8;
 }
 
+// Does a 128-dim layer with this ratio take the band?  The work test reads K->ne[1], which is the number of KV
 // iterations the kernel will execute: K is a permuted view of the KV cache whose extent is the PADDED USED
 // length (r315 corrected r314's "cache size" here -- measured on a 27B, `-c 8192`: 256 cells at d0, 5376 ->
 // 5632 while generating, 8192 only during a prompt ubatch or in the graph-RESERVATION pass, where the
@@ -523,6 +524,7 @@ static inline bool ggml_cuda_fattn_band_wmma_h128_applies(const ggml_tensor * K,
     return saving > 0 && K != nullptr && K->ne[1]*saving >= ggml_cuda_fattn_band_h128_min_work();
 }
 
+// 256-dim heads (27B / 35B-A3B / qwen4exp, the published default since r6) take the band only where its
 // per-layer cost is paid back -- the same work test as the 128-dim arm, on the same attribute.
 //
 // Per op (gfx1201, one R9700, head 256, 4 KV heads, band / tile time, the best P of 4/8/16/32/64, q8_0 / f16):

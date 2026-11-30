@@ -1002,6 +1002,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // multiple of it, but never below lcm(blck_size, 64) (MMB needs K % 64 on the down).
             //
             // WHY: Flash-Next's 640-wide experts / shared expert otherwise split 256 / 384 at two devices -- the
+            // light GPU waits in every MoE layer's all-reduce.  Gate, up and down all take blck_size from the down
             // (tensor_axis_0), so their SPLIT-AXIS boundaries stay identical and only the grouping changes.
             //
             // WHY OPT-IN (r338): the granularity IS the reduction's grouping, so enabling this moves the logits of
@@ -2218,6 +2219,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
+        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing.
+        // a resident context (explicit `--lazy-mode off` under a mapped load) must NOT be turned into
         // a host-pointer buffer over the mapping -- that is the whole point of `off` -- so it takes
         // the plain host-buffer path below and the loader reads its tensors into RAM.
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
@@ -2252,6 +2255,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
 
+            // the tensors point directly into the mapping: the pages must survive the load
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                 const auto * w = ml.get_weight(ggml_get_name(t));
                 if (w != nullptr) {
@@ -2383,7 +2387,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // TODO #333: what the load mode's pin actually bought, once, so an operator can compare it with the tier's
     // budget.  `-lme`'s holes are NOT in this number: they stay pageable on purpose (their device reads come
+    // from the pinned host pool), so a `-lme N --load-mode mmap+mlock` run must read ~N less pinned host-expert
     // bytes than the same run without the exemption, not the whole expert set.
     if (use_mlock && !ml.no_alloc && !pimpl->mlock_mmaps.empty()) {
         size_t pinned = 0;
@@ -2417,6 +2423,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // TODO #135: refuse a degenerate `-sm tensor` spread of the host-resident expert tables (a silent ~5x
     // decode cliff).  It goes here, not earlier: a host-expert tensor does not have its host buffer until
+    // the loader places the tier DURING the data load (measured: 0 of 733 tensors has a host buffer before
     // `load_all_data`), so the placement is only readable afterwards -- the same point the tier census uses.
     check_host_expert_split_shares();
 

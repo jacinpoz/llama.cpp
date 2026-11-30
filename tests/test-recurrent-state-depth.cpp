@@ -149,6 +149,7 @@ static double run_case(
 // sequence's rollback must keep its snapshot planes.  build_rs relocates the
 // extra states (the cells inside [head, head+n_rs) that no sequence of this
 // ubatch uses) by copying plane 0 only, so a moved cell's planes 1..n_rs_seq
+// stay at the old index and are overwritten by the cells that take their
 // place.  With n_seq_max = 3 and 3 resident sequences, a batch of
 // [seq 0, seq 2] spans cells 0..2, and find_slot swaps seq 1 (cell 1) with
 // seq 2 (cell 2): seq 1 becomes the extra state, its snapshots are read from

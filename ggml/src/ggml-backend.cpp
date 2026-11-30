@@ -494,6 +494,7 @@ size_t ggml_backend_dev_slab_stage_slots(ggml_backend_dev_t dev) {
     //
     // wip/flash-next-prefill: this hook is ALSO how the generic layers read the transport's ONE buffer count
     // without depending on the CUDA backend's header -- the scheduler's pipeline depth and the Meta backend's
+    // per-device ring depth both take it from here, so they cannot drift from the region the slab carved.
     if (dev == nullptr || dev->iface.slab_stage_slots == nullptr) {
         return 0;
     }
@@ -670,6 +671,7 @@ enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer
     // padding clears cannot offset by the full expert count (see `moe_cache_get_table`).  Those clears all
     // read this as `== GGML_BACKEND_BUFFER_USAGE_COMPUTE`, so a null buffer must answer "not a compute
     // buffer" rather than abort -- the widening is to EVERY width in r258 (an identity table is served in
+    // place in the prefill band too, so MMQ/MMB now take a buffer-less table), which would otherwise be a
     // null dereference in `ggml_cuda_mul_mat_q`.
     if (buffer == NULL) {
         return GGML_BACKEND_BUFFER_USAGE_ANY;
@@ -1653,6 +1655,7 @@ struct ggml_backend_sched {
     int64_t tr_gather_bpt;                         // 0 = nothing measured yet
     int64_t tr_gather_tok;                         // the width it was measured at (a sample is kept only when WIDER)
     int64_t tr_read0;                              // the gather-read counter at the start of this graph (-1 = n/a)
+    bool    tr_gathered_cur;                       // this graph let the gather take an offloaded expert table
     struct pipe_ent { struct ggml_tensor * dst; size_t off; size_t size; } pipe_ent[GGML_SCHED_PIPE_MAX_BUFS][64];
     bool    stage_enabled;
     // wip/moe-expert-cache: device-side expert gather for offloaded `MUL_MAT_ID` uploads (0 = off, 1 = pool-backed
@@ -2510,6 +2513,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                src->buffer != NULL && ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         // The copy of these expert weights was created for a consumer in an earlier
                         // split.  That split staged only the experts its own routing selected (or let
+                        // the expert cache take the copy over), so a second consumer in a later split
                         // (e.g. the qwen4exp unmasked MTP export, which recomputes the last layer's FFN
                         // on every row) would read experts that were never staged.  Register the
                         // weights as an input of this split as well, so they are staged again for
@@ -2889,6 +2893,7 @@ static bool sched_pipe_on(void) {
 
 // The buffer COUNT.  wip/flash-next-prefill: it is NOT a free-VRAM decision.  The buffers live INSIDE the slab
 // (the transport region is a carve in the slab's work band, released at every prefill -> decode transition), so
+// their real cost is the hot set they take away from the DECODE arena -- and the free-VRAM figure at scheduler
 // construction knows nothing about the arena, which is sized later (`MoE expert cache (auto): arena ...
 // residency`).  Three buffers are ~2 % faster at prefill than two, but the third one's set hurts decode badly
 // when the arena cannot hold a good working set.
@@ -2984,6 +2989,7 @@ static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_
             continue;
         }
         // TODO #133: an expert table the cache serves IN PLACE at this width must not be staged either -- the
+        // take-over skips the `input_cpy` copy entirely and the op reads the arena, so a fill would be a
         // whole-table re-copy out of VRAM that nothing reads (measured before the guard: 61 GiB for a
         // 3049-token prompt on a 100 %-resident arena, serialised against the compute, which left 3-GPU prefill
         // SLOWER than 1-GPU).  All-or-nothing per split, exactly like the gather above: a merged routed-MoE
@@ -3294,6 +3300,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
         return false;   // the first wide ubatch has nothing to overlap the fill with: gather this one
     }
     const double exposed = (double) (host_bytes - covered);
+    // THE MEASURED RULE (issue #368).  Once any wide graph has let the gather take an offloaded expert table, this
     // scheduler knows what that gather actually reads per token on THIS box, shape and prompt -- so the transport is
     // decided by comparing it against what a staged whole-table fill has to move, `(host - covered)` per ubatch:
     //
@@ -3371,6 +3378,7 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
             }
         }
         // Two measured crossover points (issue #50 WIP): ~14.5 GB/s (PCIe5 x4) crosses between 1024
+        // and 2048 tokens, ~25 GB/s (PCIe4 x16) below 1024.  Anchor at 1536 for 14.5 GB/s and take a
         // first-order slope; GGML_SCHED_STAGE_MIN_TOKENS overrides it.
         const double t = 1536.0 - 132.0*(double(bw) - 14.5);
         // Floor the gate above the widest verify batch (16), so a decode/verify batch can never stage
@@ -3473,6 +3481,7 @@ struct ggml_backend_sched_copy_state {
 };
 
 // Copy one split input to the split backend.  Expert inputs of a host-resident routed
+// table are handled here (staging hand-off, the MoE expert cache take-over/gather/update,
 // then used-expert pruning); upstream #29943 moved the pruning to llama_context::
 // sched_copy_experts, but the delivery keeps it here so the scheduler stays cache-aware
 // and upstream's llama_moe_cache (behind --moe-cache-mib) stays dormant.
@@ -3585,6 +3594,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                 // unmasked MTP export.  Either consumer's routing is not enough: the tail's
                 // ids are empty (nothing is staged) and the export's ids are computed by
                 // this very split (not ready at staging time, so they cannot drive a pruned
+                // fill and the cache must not take the copy over).  Count them and let the
                 // general input path copy the whole table for every consumer.
                 node_n_consumers++;
                 if (node == nullptr) {
@@ -3825,6 +3835,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // ... but not for one above the snapshot limit that is not a weight: see
             // sched_async_large_host_input().  Above the limit the backend reads the caller's live pointer in
             // place, and a CPU split's output (40 MiB of token embeddings per 2048-token ubatch) is rewritten in
+            // place by the next ubatch, so those take the synchronous copy below -- as upstream ggml does for
             // every host input.
             const bool host_large = ggml_nbytes(input_cpy) > GGML_BACKEND_ASYNC_SNAPSHOT_MAX &&
                 input->buffer != NULL &&
@@ -3983,6 +3994,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     sched_moe_register_tables(sched, splits);
     sched->pipe_wide_cur = false;
     sched->tr_gathered_cur = false;
+    // issue #368: snapshot the gather's cumulative read here and take the delta at the end of this graph, so the
     // selector's fallback (`GGML_SCHED_STAGE_EXPOSE_US`) has a MEASURED alternative on every wide graph that let the
     // gather work.  A snapshot of a counter is immune to the warm-up bias a wall-clock sample would carry.
     sched->tr_read0 = sched_gather_read(sched);
@@ -4008,6 +4020,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // The list holds one entry per split that carries a stageable host-weight set, and a split is one layer's
     // routed tables, so its ceiling is ~(host-expert MoE layers x roles that do not fuse): the deepest shape
     // measured is Flash-Next at 144 (48 layers x 3) and 122B-A10B at 120.  A shape past the cap loses the pipeline
+    // for its TAIL -- those splits take the serial upload, the unstaged path this transport exists to replace --
     // which is why filling it warns once instead of being silent.  The array is 2 KiB of stack in a function that
     // already had 1 KiB.
     int  pipe_host[512];
@@ -4056,6 +4069,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // decode steps included, still carries the routed expert table as a host-weight input).  The staging width
         // gate is the same predicate that decides whether a split is staged at all, so "no split in this graph is
         // wide enough to stage" IS the decode-only case.  Give the buffers back to the slab there, so the arena can
+        // take their VRAM; the next prefill graph re-creates them from `pipe_size`, which is remembered.
         if (sched->pipe_held) {
             int64_t widest = 0;
             for (int i = 0; i < sched->n_splits; i++) {
@@ -4257,6 +4271,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // the routing touches essentially every expert of a table), so a narrow graph's per-token figure is the largest
     // one and says nothing about a wide ubatch -- the sample is therefore taken from the WIDEST graph so far, which
     // is also the width the decision is made at in a steady prefill.  Only a graph that actually let the gather
+    // take a host table is a sample; anything else leaves the last measurement standing.
     //
     // issue #388: at the widest width the sample is the MINIMUM, not the latest.  The reporter's fresh-start
     // sequence reads 1.49 MB/tok on the first visit and 0.14-0.18 on the other fifteen, i.e. one cold sample put

@@ -238,6 +238,7 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
 // Since r359 the form is OPT-IN and this probe runs only when `LLAMA_KV_ROWS_DISABLE=0` asks for it: the rows
 // form was measured slower than the dense one on gfx1201 at every reachable shape, including an 18x-compacted
 // row list (the seven-arm table is in `INVARIANTS.md` r359 and in the constructor's `auto_fkvr` block below),
+// because a rows graph cannot take the derived kq mask and must run the stream-k MMA kernel at decode width.
 //
 // Measured (Strix Halo, gfx1151, Qwen3.8 Flash-Next IQ4_NL, `--kv-unified`, ONE active slot, 15.5K depth):
 // plain decode `-c 32768` 11.0 t/s and 25 backend splits in the decode graph, against 32.5 t/s with
@@ -703,6 +704,7 @@ llama_context::llama_context(
     // it.  For an M-RoPE model (Qwen3.x is IMROPE even for text) that is a batch carrying non-degenerate
     // 2-D positions, i.e. an image/audio chunk from a multimodal projector.  Two signals decide it:
     //   * `params.pos_2d` - the caller declares that 2-D positions can reach this context (`common` sets
+    //     it when --mmproj is given), so a multimodal run keeps the worst-case reserve at load time and
     //     never has to grow later;
     //   * `kq_mask_pos_2d_seen` - latched in decode() when a 2-D batch actually arrives from a caller that
     //     did not declare it, which forces one re-reserve with the packed mask.
@@ -1226,6 +1228,7 @@ llama_context::llama_context(
         // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
         // cache's priming sizing (during the warmup) places the arena.  `sched_reserve` has just measured
         // the widest compute layout, so its largest compute buffer is the wide view; pinning that much
+        // above the narrow floor + ring keeps the load-time arena above the region the first wide prefill
         // will use, instead of taking it and being evicted back on the first request.
         if (!model.moe_host_expert_bytes.empty()) {
             size_t wide_bytes = 0;
@@ -1317,6 +1320,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
             // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
             // that follows this probe reports the model's own graph as a hard failure if that does not fit
+            // either.  Throwing here would turn an unverifiable optimization into a load failure.
             LLAMA_LOG_WARN("%s: %s: the probe graph could not be reserved, set to disabled\n", func, probe.name);
             enabled = false;
             return;
@@ -1546,6 +1550,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 //     depends on the *cache* rather than only on the batch - which is why the decode() latch exists.
 //   * alibi, which encodes a *value* (the distance) rather than a predicate.
 // Every other reason the derived form is skipped is already covered without this predicate:
+//   * the `allow_derived == false` builders (MLA / lightning-indexer / MSA) never take the derived
 //     branch at all, so their reserve graph already holds the packed mask;
 //   * alibi, a multi-stream KV cache and a disabled flash attention disable the derived form globally
 //     (resolve_fused_ops()'s probe), so those reserves are packed anyway - the alibi term above is
@@ -1554,11 +1559,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 //     pads to at least 256 cells, so the stride gate always holds (verified on gfx1100 with a
 //     text-only append at an off-stride position: every prefill graph logged DERIVED);
 //   * a `n_tokens <= 8` batch, and a multi-sequence batch of at most KQ_DERIVED_MULTISEQ_MIN_TOKENS (32)
+//     tokens - the multi-slot verify steps - take a packed mask, but it is a few MiB and fits the reserved
 //     layout's slack (the same was true before the derived form existed).
 // If a new reason to reject the derived form is ever added to kq_mask_derivable(), it must be added
 // here too - otherwise a later batch can force the growth this predicate exists to prevent.  The
 // ggml-alloc layout invalidation + the compute-buffer growth log are the safety net if that happens.
 // upstream #29943/#29887: (re)create the scheduler and (re)install the expert-copy and graph-realloc
+// callbacks.  The delivery's scheduler keeps its own copy path, but the realloc callback is load-bearing.
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -4675,6 +4682,7 @@ private:
 // as async copies into one reused pinned staging area, synchronize each backend once, and copy to the caller's
 // buffer on the host.  Restores are batched the same way through the same stage (llama_io_read_host, below;
 // LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
+// 256) keep the old path in both directions, so a whole slot save or load never pins gigabytes.
 //
 // Fold (r96, PR #189): the staging buffer (`state_stage`) is kept by the context across saves and rounded up to
 // 16 MiB, so a context holds the checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory
@@ -4701,6 +4709,7 @@ static bool llama_state_async_enabled(size_t total) {
 // the next group's pack never overwrites a range a queued copy still reads; the SAVE side records one event per
 // (backend, group) AFTER that group's copies are queued and synchronizes it before the group is copied out (an
 // event re-recorded for a later group would move past the earlier one, hence one event per group); and a
+// backend with no events (the CPU backend, a device whose iface has no `event_new`) makes the whole copy take
 // the single `llama_state_sync_all` path, exactly as before.  The restore side needs no events: it queues each
 // group's `set_async` and keeps the one-per-backend sync at the end.
 static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & sizes, size_t total) {
@@ -4737,6 +4746,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
 //     the threads are where this box's win is and the streaming stores are free; three or more threads lose to two
 //     on a dual-channel DDR5 controller.
 // The copy is per group (see llama_state_pipe_groups), and the group loop stays the caller's: a group's device
+// copies are fenced by its event before it is copied out, so the pieces of ONE group are what the workers take.
 // LLAMA_STATE_COPY_THREADS: 0 = the pre-r152 path (one plain memcpy per piece), 1 = streaming stores on one
 // thread, N = streaming stores on N threads (default 2).  States below 16 MiB keep the plain copy: the whole copy
 // is then a few hundred us and a thread hand-off costs more than it saves.
@@ -4861,6 +4871,7 @@ struct llama_state_copy_job {
 // (~100 MB/s) against 21.9/38.9 ms for the same bytes over the host path.  Queue one band of pieces through the
 // context's pinned state stage and synchronize once per band instead: 14.7/17.2 ms, i.e. 150x, and the
 // single-device arm (which copies on the device and never reaches this) is unchanged at 3.0/3.2 ms.
+// Returns false when the caller must take its own path (no context, no pinned host buffer type, LLAMA_STATE_
 // STAGE_MIB=0 which is the A/B arm).
 static bool llama_state_copy_staged(llama_context * lctx, const std::vector<llama_state_copy_job> & jobs) {
     static const size_t band_max = [] {
@@ -4941,6 +4952,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
 }
 
 // whether a copy into `buf` has to be staged: the destination cannot copy on device (the meta backend), so
+// `ggml_backend_tensor_copy` would take its own pageable bounce
 static bool llama_state_copy_bounces(ggml_backend_buffer_t buf) {
     ggml_backend_dev_t dev = buf != nullptr ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
     return dev != nullptr && ggml_backend_dev_is_meta(dev);

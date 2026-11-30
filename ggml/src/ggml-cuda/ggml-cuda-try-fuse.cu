@@ -1742,6 +1742,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 // rope, norms, and the *prefill* MoE fusions) stays on.  The decode/verify MoE must run through
 // `ggml_cuda_mul_mat_id`, which is where the slot-remap consumer lives; a fused MoE bypasses it
 // and would read the redirected `input_cpy`, which the scheduler did not populate (the cache took
+// the input over).  Prefill (n_tokens > band) is untouched: the cache does not take those inputs
 // over, their `input_cpy` is fully copied, and their fusions keep firing bit-identically.
 static void moe_fuse_trace(int ne2, bool blocked, const char * why) {
     static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
@@ -1781,6 +1782,7 @@ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, 
             return false;
         }
         // No routed expert table at all (the model is fully device-resident: `-ncmoe 0`, or a `-ncmoe`
+        // that did not offload, e.g. on unified memory).  The cache can never take an input over, so its
         // fusions must behave exactly as if it were disabled -- otherwise enabling the cache changes the
         // output vs the cache-less oracle, because this stand-down changes the arithmetic.
         if (!moe_cache_has_tables()) {
@@ -1797,6 +1799,8 @@ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, 
         // which requires EVERY table.  The movable-boundary slab evicts tables PER TABLE, so one
         // evicted table flipped the cache-band arithmetic of the whole graph -- and because the plain
         // and MTP arms evict at different points, the greedy streams diverged at a near-tie.  Ask THIS
+        // table instead, under the exact `identity` condition the scheduler take-over uses,
+        // so the fusion guard and the take-over agree per table (the code's own OPEN 2 invariant).
         const int device = cuda_ctx->device;
         // gate+up+GLU: one fused kernel reads both lanes, and it seeds the gate lane from the up
         // table's remap, so BOTH tables must serve or the pair stands down together.
@@ -1820,6 +1824,7 @@ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, 
             // The down-fold is redirect-safe by construction: its call site (`moe_cache_fusion_serve`)
             // sends a served table to the arena and falls back to the raw, scheduler-copied table when
             // the cache does not serve, and the raw fallback is bit-identical to the per-op chain (the
+            // fallback re-fills a copy a broken take-over promise left empty).  Do NOT stand it down
             // while the arena is still cold: that selected raw MUL_MAT_ID + MWR at
             // W=1 and the cache-aware down-fold at W>=2, which are not bit-identical (the qwen35moe
             // (35B-A3B) `-sm tensor -ncmoe` width impurity, TODO #53).
@@ -1845,9 +1850,11 @@ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, 
 
 // issue #294 (TODO #327): the fused-launch contract for every fusion that reads a ROUTED expert table directly.
 // A fused MoE never passes `ggml_cuda_mul_mat_id`'s redirect, so without this it read the scheduler's
+// `input_cpy` -- which a cache take-over deliberately never filled.  Resolve every routed lane through the
 // cache with the same per-table query the per-op consumer makes, and hand the caller the arena copies:
 //   returns true  -> launch on `src0_c`/`ids_c`, with `args.gate` repointed at `gate_c`
 //   returns false -> the lanes are unanimous STAGED: keep the graph's tensors (the scheduler filled them)
+// `*stand_down` is set when the lanes DISAGREE (one served in place, one staged).  A take-over is per TABLE, so
 // one lane's copy may never have been written, and only the per-op chain -- which resolves each table for
 // itself -- may consume that state.  A caller that stands down must leave `fused_node_count` at 0, so the
 // nodes run unfused.  `kind` is the decode census kind (4 = mmvf, 5 = mmvq).
@@ -1857,6 +1864,7 @@ static bool fuse_serve_routed(ggml_backend_cuda_context * ctx, const ggml_tensor
         ggml_tensor * src0_c, ggml_tensor * ids_c, ggml_tensor * gate_c, bool * stand_down) {
     *stand_down = false;
     if (ids == nullptr) {
+        return false;   // a dense matmul: no routed table, so no take-over can be outstanding
     }
     const moe_cache_serve_status serve = moe_cache_fusion_serve(op, src0, gate, ids, ctx->device, ctx->stream(),
                                                                src0_c, ids_c, gate_c);
@@ -1866,6 +1874,7 @@ static bool fuse_serve_routed(ggml_backend_cuda_context * ctx, const ggml_tensor
         return false;
     }
     if (serve != MOE_CACHE_SERVE_IN_PLACE) {
+        // STAGED: the lanes the scheduler copied.  A lane whose take-over promise was broken by a mid-pass
         // eviction has already been re-filled by the serve query (`moe_cache_fusion_serve` owns that repair
         // for every fusion, so a new fused site cannot forget it); return false so the caller launches on the
         // graph's own tensors.
@@ -2990,6 +2999,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
                 // issue #294: the decode MoE may read a compact arena + slot-remapped ids instead of the
+                // full expert tables.  Resolve BOTH lanes together: a take-over skips the scheduler copy
                 // per TABLE, so a one-lane redirect would read a lane nobody filled.
                 ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
                 ggml_tensor src0_c, ids_c, gate_c;

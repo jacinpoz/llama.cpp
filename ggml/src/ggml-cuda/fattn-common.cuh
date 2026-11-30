@@ -192,6 +192,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     // and spilled registers on gfx1030), so its last tile can read past the last K/V row.  The bound:
     // nbatch_fa is a 9-bit config field, but GGML_CUDA_FATTN_TILE_CONFIG_CASE static_asserts
     // nbatch_fa <= 256 (and nbatch_K <= 256); the K tile loads I = nbatch_fa rows and each V chunk
+    // loads nbatch_V rows with static_assert(nbatch_fa % nbatch_V == 0), so every unchecked load is
     // bounded by nbatch_fa and the real over-read is at most nbatch_fa - 1 <= 255 rows.  511 =
     // 2 x 256 - 1, i.e. a 2x margin.  For the staged F16 cache that slack has always existed inside
     // the KV cache allocation, but the converted buffers above are exact size and sit at the very
@@ -360,6 +361,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_q4_1_chunk(
     const float d = __half2float(d_h);
     const float m = __half2float(m_h);
 
+    // Elements 0..15 take the low nibble of qs[j], elements 16..31 the high nibble (interleaved).
     const int lo   = off < QK4_1/2;
     const int base = lo ? off : off - QK4_1/2;
     const uint8_t * qs = (const uint8_t *) (bp + 2*sizeof(half));
@@ -1861,6 +1863,7 @@ void launch_fattn(
     // `cudaFree` are illegal there (CUDA returns cudaErrorStreamCaptureUnsupported; HIP's relaxed mode
     // tolerates them, which would be a per-runtime difference).  This used to be argued from "a
     // multi-token graph is never captured", which stopped being true when GGML_CUDA_GRAPH_MAX_TOKENS
+    // (default 16) let 9..16-token graphs -- verifies, short prompts and prefill tails alike -- take the
     // graph path: above the <= 8-row band a native-capable operand STAGES, so such an op CAN be inside
     // a capture.  Two things make that safe: `ggml_backend_cuda_context::capturing` makes
     // `fattn_stage_try_get` return nullptr during a capture (the op reads the raw cache for that call,
@@ -1997,6 +2000,7 @@ void launch_fattn(
     const bool stage_ok = stage_buf != nullptr;
     const bool use_native_K = (native_width || !stage_ok || !stage_cap_K) && kv_native_K != FATTN_KV_NATIVE_NONE;
     // A V that is a view of K is the same cache data: it must follow K's staging decision rather than
+    // take its own (stage_V below is then false and K_f16_stage is reused).
     const bool use_native_V = V_is_K_view ? use_native_K :
         ((native_width || !stage_ok || !stage_cap_V) && kv_native_V != FATTN_KV_NATIVE_NONE);
     const bool stage_K = kv_native_K != FATTN_KV_NATIVE_NONE && !use_native_K;
@@ -2351,6 +2355,7 @@ void launch_fattn(
         blocks_num.z = 1;
 
         // In the decode/verify band the KV of every output tile is split over a fixed number P of
+        // blocks that take the nbatch_fa-row KV iterations round-robin (block i processes iterations
         // i, i+P, i+2P, ...; launched as gridDim = (ntiles_dst, P)), like the tile kernel's
         // parallel_blocks.  P depends only on the device (nsm) or an explicit override, never on n_q
         // or on the KV length, so a given KV iteration always lands in the same block at the same
@@ -2412,6 +2417,7 @@ void launch_fattn(
         // verify than for the plain decode of the same row, and a greedy near-tie flipped (measured on
         // 3 devices `-sm tensor`: 5630, padded 5632 against 5888).  So pin P for the band to the value
         // the search reaches at saturation (one full wave, a device/width constant) and let a shorter
+        // cache only take FEWER parallel blocks: then every block owns at most one KV iteration (the
         // order is ascending KV) and the extra trailing partials are neutral, which the combine adds as
         // exactly 0.  The band's own kernel already pins its P for the same reason (a device/shape
         // constant, `ggml_cuda_fattn_band_wmma_split`, r316/r322).

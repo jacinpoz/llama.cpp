@@ -485,6 +485,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     ggml_cuda_unroll<7>{}(load);
 }
 
+// V4: native quantized K/V tile load.  Same (i, j) thread mapping as the half2 loader above, but each
 // 16-byte (GGML_CUDA_FA_Q8_CHUNK element) tile chunk is dequantized from the raw q8_0/q4_0 source
 // instead of copied (see ggml_cuda_fattn_dequantize_q8_0_chunk / _q4_0_chunk).  `el_off` is the
 // element offset of the tile's first column within its row; `stride_KV` is the row stride in bytes and
@@ -504,6 +505,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
     // el_off is always a multiple of nbatch_K (and nbatch_K % 8 == 0 for every config), so the
     // chunk grid lines up with the q8_0 block grid; checked at compile time by the assert above.
 
+    auto load = [&] __device__ (const int n) {
         const int stride_j = warp_size >> n;
 
         if (stride_j == 0) {
@@ -568,8 +570,10 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
             }
         }
     };
+    ggml_cuda_unroll<7>{}(load);
 }
 
+// BF16->F16 converting tile load for the F16-math fallback (BF16 K/V on targets without
 // v_dot2_f32_bf16, and the host pass). Compile-only on native-BF16 targets.
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
 static __device__ __forceinline__ void flash_attn_tile_load_tile(
@@ -577,6 +581,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
+    auto load = [&] __device__ (const int n) {
         const int stride_j = warp_size >> n;
 
         if (stride_j == 0) {
@@ -613,6 +618,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
             }
         }
     };
+    ggml_cuda_unroll<7>{}(load);
 }
 
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
@@ -621,6 +627,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
+    auto load = [&] __device__ (const int n) {
         const int stride_j = warp_size >> n;
 
         if (stride_j == 0) {
@@ -661,8 +668,10 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     // 7: max  1*16= 16 bytes,   4 bf16
     static_assert(J % 8 == 0, "bad J");
     static_assert((J/2) % cpy_ne == 0, "bad J");
+    ggml_cuda_unroll<7>{}(load);
 }
 
+// Conversion-only tile load (2-byte KV element -> 4-byte float tile) for the non-FAST kernel path.
 // The nv_bfloat162 instantiation is compile-only (native-BF16 targets always build the FAST path).
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, typename T_in>
 static __device__ __forceinline__ void flash_attn_tile_load_tile(
@@ -1959,6 +1968,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * mask = dst->src[3]; // null for a derived mask (upstream #32217 declaration)
     // A mask with a head dimension is not shared by the Q heads of a K/V head (upstream #32217), and the
     // mask is asked through the one predicate (ggml_cuda_flash_attn_ext_has_mask): a derived op carries
+    // no mask tensor at src[3], and asking src[5] (the kv_rows form) alone made the derived form take the
     // ncols2 = 1 variants where the same op with a packed mask takes ncols2 > 1 (r268)
     const bool use_gqa_opt = ggml_cuda_flash_attn_ext_has_mask(KQV) && (mask == nullptr || mask->ne[2] == 1) &&
         max_bias == 0.0f && Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
@@ -1971,6 +1981,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
 
 #ifdef GGML_USE_HIP
     // The fold's own kernel reads BOTH operands natively as q8_0 (it is a copy of the tile kernel with one
+    // K/V type), so a MIXED pair (optional 0101: type_V != type_KV) must never take it.  The check is on the
     // operands, not on the template parameter, so a later mixed-K/V layer needs no edit here.
     if constexpr (DKQ == 256 && DV == 256 && type_KV == GGML_TYPE_Q8_0) {
         if (K->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0 &&

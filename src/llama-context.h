@@ -370,6 +370,7 @@ public:
     // in) and is set from the UNCLAMPED speculator config, because whether the draft may stay wide is
     // decided after the context exists.  The layout this run will actually issue is capped by the MoE
     // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
+    // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
     // forbids.  Returns `cparams.n_rs_batch` when there is no band (no arena: nothing to reserve for).
     uint32_t verify_batch_width() const;
 

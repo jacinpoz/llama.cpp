@@ -3752,6 +3752,7 @@ common_speculative_init_result::common_speculative_init_result(
 
         // wip/slab-transient-absorption (step 4): `common_init_result` normally loads the draft model
         // before the target context, so the slab is sized from the free VRAM measured with it resident.
+        // The fallback load below keeps other callers working unchanged.
         llama_model * model_dft = model_dft_pre;
         if (model_dft == nullptr) {
             LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
