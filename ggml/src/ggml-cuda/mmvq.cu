@@ -59,6 +59,7 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 #endif
 
 #include "mmvq-vecdot.cuh"
+#include "mmvq-moe.cuh"
 
 
 #include "mmvq-rdna.cuh"
@@ -1940,6 +1941,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    // MoE down + weighted reduction fold, armed by ggml_cuda_mwr_fold_mark for this MUL_MAT_ID
     if (ids && ctx.mwr_fold_experts == dst && ggml_cuda_mwr_fold_serve_ok(ctx, dst) &&
             fusion_local.gate == nullptr && fusion_local.shared_up == nullptr &&
             fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr) {
@@ -2437,6 +2439,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
 
     // The down + weighted-reduction fold covers this MUL and the reduction's ADDs in one launch; folding only the
     // MUL here sets x_scale, which disqualifies that fold and leaves the reduction to a second launch per MoE
+    // layer.  ggml_cuda_mwr_fold_mark only ARMS a node ggml_cuda_mwr_fold_serve_ok() answers yes for, so an armed
     // node really is one the reduction fold can serve -- standing aside here can never trade a fold for nothing.
     // GGML_CUDA_MWR_FOLD_FIRST=0: the old precedence (default off outside HIP: nvcc ignores the fold sum's
     // `#pragma clang fp contract(off)`, so there the fold would be the LESS exact of the two; =1 turns it on).

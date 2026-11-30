@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-moe-weighted-reduction.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -36,6 +37,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmb.cuh"
 #include "ggml-cuda/cpy-batch.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -1675,6 +1677,7 @@ static bool ggml_cuda_graph_capture_active() {
 static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    ggml_cuda_mmb_release_all();
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -6080,6 +6083,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const int64_t ne11 = src1->ne[1];
+    if (ggml_cuda_mmb_supported_mm(src0, src1, dst)) {
         return false;
     }
     const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
@@ -6168,6 +6172,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // (n_tokens <= 8) stays on the existing kernels and W = 1..8 is bit-identical either way.
     // off (ROCBLAS_USE_HIPBLASLT=0): rocBLAS's own Tensile kernels are much slower on these shapes
     // (GGML_CUDA_MMB_BF16_DENSE / GGML_CUDA_MMB_BF16_MIN_T).
+    if (ggml_cuda_mmb_supported_mm(src0, src1, dst)) {
         return;
     }
         // src of bias add is the unreshaped probs (-2 instead of -1)
@@ -6442,6 +6447,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
         node_idx++;
 
+        if (ggml_cuda_mmb_supported_mmid(src0, src1, ids, dst)) {
+            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst);
             return;
         if (nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
@@ -8719,6 +8726,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_fattn_new_graph_eval(*cuda_ctx);
     cuda_ctx->mwr_done_graph = nullptr;
     cuda_ctx->bf16_src1_cache_clear();
+    ggml_cuda_mmb_set_active_ctx(cuda_ctx);
+    ggml_cuda_mmb_begin_graph();
 
     // wip/slab-transient-absorption (step 2b-2): the two per-graph activation caches must not OUTLIVE the
     // graph.  They are cleared at the start of the next compute anyway, so releasing them at scope exit (on
@@ -8730,6 +8739,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ~per_graph_cache_yield() {
             // diagnostic (GGML_CUDA_POOL_STACK_CENSUS): what the graph retained until its end
             c->pool_stack_census();
+            ggml_cuda_mmb_yield_caches(c);
             c->bf16_src1_cache_clear();
             // every per-graph pool block is now marked dead; drain the pool stack top-first (a VMM pool
             // asserts LIFO on free, and the caches evict/grow in an order it cannot accept)
@@ -8884,6 +8894,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     cuda_ctx->capturing = false;
     if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }
 
+    ggml_cuda_mmb_compute_done();
     return GGML_STATUS_SUCCESS;
 }
 
@@ -8915,6 +8926,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+    // The arch-keyed predicates this pass consults (MMB's mmb_enabled()/mmb_cfg() and the marks they
     // is always this context's.  The scheduler calls this pass for a split of whichever backend, and
     // under the meta backend it is forwarded per child from meta graph_compute, so the current device
     // can still be the previously computed one (mixed-arch box).  ggml_cuda_set_device() is a no-op
@@ -8938,14 +8950,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // of a new graph is seen (the scheduler optimizes every split of one graph before computing any
     // of them, so marks set below must survive the remaining splits' optimize calls).
     const int mark_log = g_mmb_mark_log;
+    ggml_cuda_mmb_set_active_ctx(cuda_ctx);
     // BF16-only marks are per backend context and (re)built for the graph being optimised.  The
     // scheduler optimises every split of one graph before computing any of them, so the first
     // optimize pass of a graph clears and the remaining splits add to the same set.  Cleared when a
     // compute happened since the last optimize, or when the same graph's first split is seen again.
+    const bool do_clear = ggml_cuda_mmb_optimize_begin(opt_key);
     if (mark_log >= 2) fprintf(stderr, "MMB_OPT backend=%p key=%s n_nodes=%d clear=%d marks=%zu\n",
+            (int) do_clear, ggml_cuda_mmb_marks_count());
 
     // The HC16 "BF16-only" marks below let a producer elide its F32 output and have every consumer
     // re-read a BF16 copy out of the per-graph activation cache.  That contract only holds while the
+    // whole graph runs as one backend compute: ggml_cuda_mmb_begin_graph() resets the cache at the
     // start of EVERY compute, so with an eval callback (llama-imatrix, common/debug) the scheduler
     // runs each MUL_MAT as its own sub-graph and the cache is cleared between the producer and the
     // GEMM -- which then re-converts the never-written F32 buffer and reads garbage (imatrix:
@@ -8960,6 +8976,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // the check must not look at alias/buffer state.  LLAMA_MMB_HC16>=1 (== GGML_CUDA_MMB_HC16).
     {
         static const int hc16 = [] { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : 1; }();
+        if (hc16 >= 1 && ggml_cuda_mmb_active() &&
                 GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
             auto reads = [](const ggml_tensor * t, const ggml_tensor * x) {
                 for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == x || t->src[s]->view_src == x) return true;
@@ -8974,6 +8991,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 // the gate weight is [K=320, M=10240]; gr itself is [M=10240, T]
                 if (gr->src[0]->ne[0] != 320 || gr->src[0]->ne[1] != 10240) continue;
                 if (ggml_nrows(gr) < 512) continue;
+                if (!ggml_cuda_mmb_supported_mm(gr->src[0], gr->src[1], gr)) continue;
                 int gi = -1;
                 for (int k = 0; k <= i; ++k) if (cgraph->nodes[k] == gr) { gi = k; break; }
                 if (gi < 0) continue;   // producer not in this split -- cannot guarantee the BF16 copy
@@ -8987,6 +9005,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     ok = false;
                 }
                 if (ok && nread > 0 && elide_f32) {
+                    ggml_cuda_mmb_mark_bf16_only(gr);
                     static const int lg = [] { const char * e = getenv("GGML_CUDA_MMB_LOG"); return e ? atoi(e) : 0; }();
                     if (lg) { static unsigned hits = 0; if (hits++ < 2) fprintf(stderr, "MMB_HC16 gate marked BF16-only: %s (M=%d K=%d T=%d)\n",
                             gr->name, (int) gr->ne[1], (int) gr->ne[0], (int) (gr->ne[2] * gr->ne[3])); }
@@ -8999,12 +9018,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // copy".  Producers that can emit one (the fused rms_norm+mul, the fused sigmoid+mul, and
     // dsv4_hc_pre) write it into slot 0 in addition to the F32 output, and the GEMM's activation
     // conversion finds and skips it.  The F32 output stays valid for every other consumer, and the
+    // copy is RNE-rounded exactly as mmb_cvt_f32_bf16, so the GEMM arithmetic is bit-identical.
     // Dense MUL_MAT only; F32-weight GEMMs read the activation directly (tiny-M / f32split).
     {
         static const int hc16 = [] { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : 1; }();
+        if (hc16 >= 1 && ggml_cuda_mmb_active() &&
                 GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
             auto rootof = [](const ggml_tensor * t) { while (t->view_src) t = t->view_src; return t; };
             // The marking pass runs per split, but a tensor's consumers may live in another split,
+            // where the per-compute BF16 activation cache (cleared by ggml_cuda_mmb_begin_graph at
             // the start of every backend compute) is not populated.  Scan the whole scheduled graph
             // and treat any consumer outside this split as a non-BF16 consumer.
             const ggml_cgraph * full = (params && params->full_graph) ? params->full_graph : cgraph;
@@ -9027,18 +9049,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     any = true;
                     if (i < split_off || i >= split_end) return 2;   // consumer in another split
                     if (t->op == GGML_OP_MUL_MAT && t->src[1] && rootof(t->src[1]) == root && t->src[0] &&
+                            ggml_cuda_mmb_reads_bf16_act(t->src[0], t->src[1], t)) continue;
                     // A routed MMB reader does NOT authorise eliding the F32 output (TODO #115): the
                     // gate+up MUL_MAT_ID pair that reads this activation may be served by the mmq
                     // triple (block 08's routed gate/up+GLU fusion) or by mul_mat_q_pair instead of
                     // by the two individual MMB muls, and both read the F32 tensor.  Keep the F32
                     // output (mark the bf16 copy instead) so a preempting fusion is still correct.
                     if (t->op == GGML_OP_MUL_MAT_ID && t->src[1] && rootof(t->src[1]) == root &&
+                            ggml_cuda_mmb_supported_mmid(t->src[0], t->src[1], t->src[2], t)) { routed_reader = true; continue; }
                     // dsv4_hc_pre reads src[0] (the HC normalized stream) through the bf16 cache when
                     // the activation is marked BF16-only (dsv4-hc.cu's xbf16 arm).  It is the one
                     // consumer that runs well after the producer, so give xn a dedicated slot: the
                     // generic slot 0 is reused by every other activation copy in between (and
                     // dsv4_hc_pre writes its own output there).
                     if (t->op == GGML_OP_DSV4_HC_PRE && t->src[0] && rootof(t->src[0]) == root) {
+                        ggml_cuda_mmb_mark_bf16_slot(root, 4);
                         continue;
                     }
                     return 2;
@@ -9049,18 +9074,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 const ggml_tensor * t = cgraph->nodes[i];
                 if (t->op != GGML_OP_MUL_MAT || t->src[0] == nullptr || t->src[1] == nullptr) continue;
                 if (t->src[0]->type == GGML_TYPE_F32) continue;
+                if (!ggml_cuda_mmb_supported_mm(t->src[0], t->src[1], t)) continue;
                 const ggml_tensor * ar = rootof(t->src[1]);
                 // every consumer in this split reading through the BF16 cache (and none elsewhere)
                 // -> the F32 output is dead: emit BF16 only.  otherwise keep the F32 output and add
                 // the BF16 copy for the GEMMs that want it (a tensor with no in-split consumer at
                 // all is left alone).
                 const int c = classify_consumers(ar);
+                if (c == 1 && elide_f32) ggml_cuda_mmb_mark_bf16_only(ar);
+                else if (c != 0)         ggml_cuda_mmb_mark_bf16_copy(ar);
             }
         }
     }
 
     // MMB DOWN16 (GGML_CUDA_MMB_DOWN16, default OFF): mark the routed-down GEMM output BF16-only so
     // the producer stores BF16 in place and the weighted reduction reads it as BF16.  Only the
+    // reduction op dispatches on ggml_cuda_mmb_is_bf16_only(experts).
+    if (ggml_cuda_mmb_down16()) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_moe_weighted_reduction_match match;
             if (!ggml_match_moe_weighted_reduction(cgraph, i, match)) {
@@ -9074,6 +9104,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (xi < 0 || ex->op != GGML_OP_MUL_MAT_ID || ex->type != GGML_TYPE_F32) {
                 continue;
             }
+            if (!ggml_cuda_mmb_supported_mmid(ex->src[0], ex->src[1], ex->src[2], const_cast<ggml_tensor *>(ex))) {
                 continue;
             }
             if (ex->src[0]->type != GGML_TYPE_IQ4_NL) {
@@ -9085,6 +9116,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (ex->ne[0] % 8 != 0 || ggml_nrows(ex) < 512) {
                 continue;
             }
+            if (elide_f32) ggml_cuda_mmb_mark_bf16_only(ex);
         }
     }
 
@@ -9092,6 +9124,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // block_out (attention out-proj / MoE reduction) and residual tensors BF16-only so their
     // producers store BF16 in place and the fused combine reads/writes BF16.  Guards mirror the
     // reference: prefill only (>= 512 rows) and only when every consumer can read a BF16 copy.
+    if (ggml_cuda_mmb_blk16() || ggml_cuda_mmb_res16()) {
         auto reads_any = [](const ggml_tensor * t, const ggml_tensor * x) {
             for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == x || t->src[s]->view_src == x) return true;
             return false;
@@ -9101,6 +9134,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_cuda_hc_combine_norm_args ca;
         }
         static const int blk_dbg = [] { const char * e = getenv("GGML_CUDA_HC_BLK16_DEBUG"); return e ? atoi(e) : 0; }();
+        if (ggml_cuda_mmb_blk16()) {   // block_out (attention out-proj / MoE merge) is read only by the fused combine
             std::vector<const ggml_tensor *> blks;
             for (const auto & ca : comb) blks.push_back(ca.block_out->view_src ? ca.block_out->view_src : ca.block_out);
             for (const ggml_tensor * b : blks) {
@@ -9111,6 +9145,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 // arms are taken here (the reduction/merge arm is retained for trees where they are
                 // adjacent, as in the reference).
                 bool producer_ok = false;
+                if (b->op == GGML_OP_MUL_MAT && ggml_cuda_mmb_supported_mm(b->src[0], b->src[1], b)) producer_ok = true;
                 if (blk_dbg) fprintf(stderr, "HC_BLK16 blk %s op=%s prod=%d\n", b->name, ggml_op_name(b->op), (int) producer_ok);
                 if (!producer_ok) {
                     for (int k = 0; k < cgraph->n_nodes && !producer_ok; ++k) {
@@ -9137,8 +9172,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     if (t->op == GGML_OP_MUL || t->op == GGML_OP_ADD) continue;
                     ok = false;
                 }
+                if (ok && nread > 0 && elide_f32) ggml_cuda_mmb_mark_bf16_only(b);
             }
         }
+        if (ggml_cuda_mmb_res16()) {   // residual stream: readers are the fused norm and the next combine
             std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> combp;
             for (const auto & ca : comb) combp.emplace_back(ca.residual, ca.out_res);
             for (const auto & c : combp) {
@@ -9162,6 +9199,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     if (next_combine) continue;
                     ok = false;
                 }
+                if (ok && nread > 0 && elide_f32) ggml_cuda_mmb_mark_bf16_only(r);
             }
         }
     }
@@ -9176,6 +9214,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // meta backend runs before allocation -- the marking pass alone cannot reach the graft
     // allocator.  Re-run the structural matcher here so it lands in the same place as the other
     // fusion deps.
+    if (ggml_cuda_mmb_res16()) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_cuda_hc_combine_norm_args ca;
                 ggml_tensor * rr = const_cast<ggml_tensor *>(ca.residual->view_src ? ca.residual->view_src : ca.residual);

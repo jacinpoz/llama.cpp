@@ -1876,6 +1876,7 @@ struct ggml_backend_cuda_context {
         uint64_t            fb_capture = 0;       // the buffer does not exist and this is a graph capture
         uint64_t            fb_nomem   = 0;       // the 64 KiB buffer could not be allocated
     } fattn_kq;
+    // MoE down + weighted reduction fold (ggml_cuda_mwr_fold_mark): armed at the down MUL_MAT_ID for its mmvq launch, which
     // then also writes the reduction; the reduction fusion at (mwr_done_graph, mwr_done_idx) launches nothing.
     const ggml_tensor * mwr_fold_experts = nullptr;
     const ggml_tensor * mwr_fold_weights = nullptr;
@@ -1883,6 +1884,7 @@ struct ggml_backend_cuda_context {
     ggml_tensor *       mwr_fold_dst     = nullptr;
     int                 mwr_fold_idx     = -1;
     const ggml_cgraph * mwr_fold_graph   = nullptr;
+    // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
     // moe-weighted-reduction.cu) at ARM time and carried here so the mmvq launcher, in F2, never names a kernel-family
     // symbol (patch-restructure T4, LAYER-MAP.md §5.2).  Valid exactly when `mwr_fold_experts` is the launched node.
     bool                mwr_fold_contract = false;  // the reduction's arithmetic: contract the fold's MUL+ADD or not
