@@ -639,7 +639,7 @@ __global__ void __launch_bounds__(MK_THREADS, 1) k_claim_only(int n_tiles, uint3
         if (local == 0) {
             tile = (int) __hip_atomic_fetch_add(claim, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
-        tile = __shfl(tile, 0, 32);
+        tile = ggml_cuda_shfl(tile, 0, 32);
         if (tile >= n_tiles) {
             break;
         }
