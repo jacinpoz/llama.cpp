@@ -4258,6 +4258,7 @@ struct test_hc_combine : public test_case {
 };
 
 // GGML_OP_HC_COMBINE -> GGML_OP_HC_MIX as one whole graph: the combine+norm fusion the qwen4exp band runs
+// by default (ggml_cuda_hc_combine_mix_try_fuse, GGML_CUDA_FUSE_HC_COMBINE_MIX).  The fused kernel writes the
 // combine result and the mixer's grouped norm in one launch, so the pair needs its own case: a single-op
 // HC_COMBINE case cannot reach it, and the fusion is default-on.  Both weight classes have their own kernel
 // (hc_mix_combine_rms_gamma for BF16, hc_mix_combine_rms_gamma_q8 for Q8_0), so both are gated here: the BF16 arm
