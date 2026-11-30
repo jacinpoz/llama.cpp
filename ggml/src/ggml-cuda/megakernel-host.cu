@@ -938,6 +938,8 @@ std::string mk_match_dump(const mk_match & m) {
 
 #ifndef GGML_MK_HOST_ONLY
 
+#include "graph.cuh"
+
 #include <memory>
 #include <unordered_map>
 
