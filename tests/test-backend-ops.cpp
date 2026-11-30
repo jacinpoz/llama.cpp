@@ -14978,9 +14978,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 for (const mm_shape & sh : shapes) {
                     test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, sh.m, t, sh.k, {1, 1}, {1, 1}));
                 }
-                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, t, 17408, 5120,
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, t, 17408, 5120,
                     false, 1, 1, false, false, true, false, {1, 1})); // ffn gate/up + swiglu
-                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, t, 5120, 17408,
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, t, 5120, 17408,
                     false, 1, 1, false, true, false, false, {1, 1})); // ffn_down + residual add
             }
         }
