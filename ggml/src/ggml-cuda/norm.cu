@@ -1041,13 +1041,11 @@ static __global__ void rms_norm_q8_1_f32(
     constexpr int kRegs = 8;
     if (ncols <= kRegs*block_size) {
         float v[kRegs];
-        float w[kRegs];
         float tmp = 0.0f;
 #pragma unroll
         for (int k = 0; k < kRegs; ++k) {
             const int col = tid + k*block_size;
             if (col < ncols) {
-                w[k] = mul == nullptr ? 1.0f : mul[col];
                 float xi;
                 if constexpr (has_add) {
                     const int64_t off = sample*stride_sample + channel*stride_channel + row*stride_row;
@@ -1071,7 +1069,7 @@ static __global__ void rms_norm_q8_1_f32(
         for (int k = 0; k < kRegs; ++k) {
             const int col = tid + k*block_size;
             if (col < ncols) {
-                v[k] = mul == nullptr ? scale * v[k] : scale * v[k] * w[k];
+                v[k] = mul == nullptr ? scale * v[k] : scale * v[k] * mul[col];
                 dst[col] = v[k];
             }
         }
