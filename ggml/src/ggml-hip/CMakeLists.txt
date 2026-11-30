@@ -135,6 +135,7 @@ endif()
 # Silence the "loop not unrolled" flood from the FlashAttention kernels.
 # AMDGPU clang's loop-unroll pass reports every bare `#pragma unroll` it cannot
 # honour, and `fattn-mma-f16.cuh` has several on runtime-bounded loops (the
+# K/V staging loop and the sparse combine path).  That is upstream noise, but
 # the delivery's native-KV arms instantiate the whole WMMA kernel once per KV
 # type per instance TU, which multiplies it into ~10k warning lines per clean
 # build.  The pragmas are advisory hints, the pass already failed, and the code

@@ -204,6 +204,7 @@ static __device__ __forceinline__ void topk_moe_argmax_stage_bias(float & max_va
 // inverted expert index (unique, so no two keys are equal), and each lane sorts its keys once (bitonic network, E a
 // power of 2).  A round is then a 5-stage max over the lane heads and a shift on the winning lane, with one unsigned
 // compare per step instead of the float/index tie logic.  The keys order exactly as the float compare does for any
+// non-NaN value except -0.0 vs +0.0, so the path is limited to the gating outputs (softmax, sigmoid, sqrt-softplus:
 // never -0.0; NaN is already sanitized), and recovers the float bit-exactly from the key.
 static __device__ __forceinline__ uint64_t topk_moe_key(const float v, const int expert) {
     const uint32_t u = __float_as_uint(v);
@@ -760,6 +761,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 // 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
 // mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
 // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+// the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
 // GGML_CUDA_ROUTER_TOPK=0: off.
 bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
                                   const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
@@ -786,6 +788,7 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128) {
         return false;
     }
+    // mul_mat_vec_f's block size choice (mmvf.cu): the fewest K iterations, the smallest block on a tie
     const int64_t max_block_size = dev.cc > GGML_CUDA_CC_OFFSET_AMD && dev.cc < GGML_CUDA_CC_RDNA1 ? 128 : 256;
     int64_t block_size_best = dev.warp_size;
     int64_t niter_best      = (x->ne[0] + 2*dev.warp_size - 1) / (2*dev.warp_size);
@@ -809,6 +812,7 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
     const ggml_tensor * x = router->src[0];
     const int n_experts = x->ne[1];
+    GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
     const int n_expert_used = weights->ne[1];
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     float clamp_val = -INFINITY;

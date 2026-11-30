@@ -548,6 +548,7 @@ static __global__ void quantize_mmq_q8_1(
                     ib = ib0 + k_block*ne1 + blockIdx.x;
                 } else {
                     // chunked grid compresses gridDim.y, so the grid can no longer express the
+                    // per-channel stride: size it exactly from the tensor (gridDim.x == ne1)
                     const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*(ne0/QK8_1_MMQ)); // first block of channel
                     ib = ib0 + k_block*ne1 + blockIdx.x;
                 }

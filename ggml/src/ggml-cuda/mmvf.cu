@@ -37,6 +37,7 @@ static __global__ void mul_mat_vec_f(
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = gb_beta ? fusion.gb_dst2 : dst_ptr;
     if ((int) blockIdx.x >= (sig_mul_add ? fusion.sma_nblk : nrows)) {
+        return;   // the padding block of a HIP launch moved off a stalling grid size (see the launch)
     }
     // sig_mul_add: one weight row, computed by every block (the same code, so the same bits)
     const int row         = sig_mul_add ? 0 : (gb_beta ? (int) blockIdx.x - fusion.gb_nrows : (int) blockIdx.x);
@@ -682,6 +683,7 @@ void launch_mul_mat_vec_f_cuda(
 
 #if defined(GGML_USE_HIP)
     // RDNA4, short F32/BF16 rows (one K iteration per thread, K <= 512) and many of them: one warp per row through
+    // mul_mat_vec_f_vb (bit-identical), 4 rows per block, at most 1792 warps in flight (the grid-size stall, see
     // GGML_MMVQ_RDNA4_DECODE_GRID). gfx1201 sweep (K 192..512 x 3072..10240 rows x 1..8 tokens): -1..-69 % while
     // (block_size/warp_size) * ncols_dst <= 36, losing up to 17 % above that; fewer rows lose up to 37 %.
     // E.g. the 10240 x 320 BF16 hyper-connection up-projection of Flash-Next GSQ: 23.6 -> 14.1 us per token.
@@ -1480,6 +1482,7 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
 
 // The qwen4exp shared-expert gate: MUL_MAT(w [K, 1], y) -> UNARY(sigmoid) -> MUL(ffn_shexp, .) -> ADD(moe_out, .), i.e.
 // ffn_out = moe_out + ffn_shexp * sigmoid(w . y), two launches (the gate GEMV and sigmoid_mul_add_f32) -> one: the GEMV
+// launch the MUL_MAT takes on its own (same instantiation, ncols_dst, block size) whose blocks each recompute the one gate
 // row and apply sigmoid_mul_add_f32's arithmetic to their slice.  Bit-identical.  The gate value, the sigmoid and the
 // product are only read by the next node, so none is stored; the output must not overlap what other blocks still read
 // (the GEMV input y and the weight).  Decode / verify band.  GGML_CUDA_FUSE_SHEXP_GATE_SIGMOID=0: off.

@@ -103,6 +103,7 @@ def get_short_name(long_quant_name):
 for filename in glob("*.cu"):
     os.remove(filename)
 
+# One translation unit per (head size, KV type) instead of one per head size.  The emitted
 # instantiations are exactly the same 12 x 8 cases; the tile kernel is instantiated per type, so
 # the 8-case files were up to 14.8 MB / 137 s and one of them gated the backend build.  CMake
 # globs template-instances/fattn-tile*.cu, so no CMake change is needed.
@@ -121,6 +122,8 @@ for type_k in TYPES_KV:
         with open(f"fattn-vec-instance-{get_short_name(type_k)}-{get_short_name(type_v)}.cu", "w") as f:
             f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
 
+# One translation unit per (head size, ncols1, ncols2) instead of one per (ncols1, ncols2) with every head
+# size inside it: the file NAME carries the head sizes, so a head can be added or dropped without rewriting
 # every other instance file.  This is the layout the tree ships (and the one the delivery's RDNA4 band kernel
 # instances are named in, e.g. `...-dkq256-dv256.cu`); regenerating must reproduce it byte for byte, otherwise
 # a stale script deletes the instantiations the band and every head >= 40 depend on.
@@ -130,12 +133,14 @@ for ncols in [8, 16, 32, 64]:
             continue
         ncols1 = ncols // ncols2
 
+        # One translation unit per (ncols1, ncols2, head size) instead of one per
         # (ncols1, ncols2).  The set of emitted template instantiations is exactly the
         # same; only their grouping changes, so this is build-time only (the native-KV
         # arm chain in fattn-mma-f16.cuh duplicates the whole WMMA kernel per KV type,
         # which made the 8-case files ~200 s each and the backend build one-file-bound).
         # CMake globs template-instances/fattn-mma*.cu, so no CMake change is needed.
         #
+        # NO head-size is skipped here, including 40 and 72: upstream's head-agnostic
         # `fattn-mma-f16-instance-ncols1_*-ncols2_*.cu` files (which carried those two heads in
         # the block's own tree) do not exist on this base -- the R09r repair replaced them with
         # this typed set, and `fattn-mma-f16-instance-*-dkq40-dv40.cu` / `-dkq72-dv72.cu` are the

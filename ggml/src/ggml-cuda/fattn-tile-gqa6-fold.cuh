@@ -93,6 +93,7 @@ static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter_KQ(
     }
 
 #ifdef FAST_FP16_AVAILABLE
+    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<T_KV>();
     using T_fast = std::conditional_t<use_bf16, nv_bfloat162, half2>;
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
@@ -233,8 +234,10 @@ static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter(
 
     constexpr int DVp = (DV + 2*warp_size - 1) & ~(2*warp_size - 1); // DV padded to multiple of 2*warp_size.
 
+    // KQ_cs == KQ chunk size, number of KQ values in j direction to store as one contiguous chunk in memory.
     // KQ is originally 2D but uses a Z-shaped 3D memory pattern like KQ[ncols/KQ_cs][DVp][KQ_cs].
 #ifdef FAST_FP16_AVAILABLE
+    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<T_KV>();
     // The packed BF16 PV reads the P pair (two rows) as two 16-byte chunks, so KQ_cs matches the F16 kernel.
     constexpr int KQ_cs = cpw < 2*cpy_ne ? cpw : 2*cpy_ne;
@@ -288,10 +291,12 @@ static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter(
         // KV loop (the first cut of this) cost ~0.5-0.8 % of tile decode at depth on gfx1201/gfx1100:
         // the per-iteration test makes the compiler rematerialize `derived` out of the parameter space
         // instead of keeping it in registers, and this kernel is register-bound by design.  Hoisting
+        // it leaves the packed path's code generation as it was, so decode pays nothing.
         if (derived.cell_pos != nullptr) {
             // The query token's visibility window, constant across the i loop below.  An empty or
             // foreign cell carries the INT32_MIN sentinel, which is below every tok_lo, so it falls
             // out of the compare and becomes -INFINITY exactly like the packed entry would.  The
+            // slope factor is skipped: the derived form is rejected for ALiBi (kq_mask_derivable()),
             // so slope == 1 here.
             const int tok_lo_j = derived.tok_lo[j];
             const int tok_hi_j = derived.tok_hi[j];
@@ -615,6 +620,7 @@ static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter(
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, ggml_type type_KV, bool fold_gqa6 = false> // D == head size
 __launch_bounds__(fold_gqa6 ? 256 : ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2),
                        ggml_cuda_fattn_tile_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_tile_gqa6_fold(
@@ -655,6 +661,8 @@ static __global__ void flash_attn_tile_gqa6_fold(
     const char * GGML_CUDA_RESTRICT V        = V_ptr;
     const char * GGML_CUDA_RESTRICT mask     = mask_ptr;
     const char * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
+    // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+    // per query tile on the packed path.  See launch_fattn.
     const kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
     const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
@@ -702,6 +710,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
 
     // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
+    // Native K/V rows for the quantized path (V4 + issue #30 item 2, elided for every other type).  The
     // tile kernel reads bf16 natively through its own type_KV, so it never needs the bf16 arm here.
     constexpr int kv_native_self = ggml_cuda_fattn_native_type_from_kernel<type_KV>();
     constexpr bool kv_is_native  = kv_native_self != FATTN_KV_NATIVE_NONE;
@@ -902,6 +911,8 @@ static __global__ void flash_attn_tile_gqa6_fold(
     // Main loop over KV cache:
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
 
+    // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+    // per (stream, query tile) on the packed path (one query tile per block, blockIdx.x).
     const uint32_t * kq_blocks_tile = kq_blocks;
     if (kq_blocks != nullptr && mask != nullptr) {
         const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
@@ -934,6 +945,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
     } else {
         // Branch without out-of-bounds checks.  The last tile may extend past k_VKQ_max, where the
         // unchecked loads would read up to nbatch_fa - 1 rows past the KV data.  In a real model that
+        // stays inside the KV cache tensor's slack, but an exact-size operand (test-backend-ops) can
         // reach the neighbouring allocation.  On RDNA2 the last tile therefore takes the checked form
         // (zero-fills the tail rows and keeps them out of the softmax; the ncols2 == 1 branch has
         // always checked its tail).  The checked form used to run for the whole loop and spilled
@@ -1141,6 +1153,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
 
 // Fold launcher: one padded eight-column block per six-head GQA group (n_q <= 8). It pins the split-KV
 // parallel_blocks to the value the UNFOLDED ncols2=2 kernel reaches for this shape, so the fold's KV
+// partitioning stays the one the delivery's tile path already had.  That is not bit-identity by
 // construction (the grouping differs: unfolded np=4 over nbatch_fa 128, fold np=1 over 64), and it is not
 // claimed to be: measured, the fold is identical to the folded-off arm at the u16 log-prob resolution of
 // the decode-width KLD point on gfx1100 and gfx1201, and the same greedy text in every measured cell.
@@ -1192,6 +1205,7 @@ static void launch_fattn_tile_gqa6_fold(ggml_backend_cuda_context & ctx, ggml_te
     // Pre-existing: K->ne[1] here, not the kv_rows-aware n_kv_cols launch_fattn uses for ntiles_KV.
     // Masked at the default GGML_CUDA_FA_SPLIT_CONST=1 (search limit = blocks_per_wave, then clamped to
     // the real kv_rows-aware ntiles_KV); only SPLIT_CONST=0 with kv_rows->ne[0] != K->ne[1] could diverge
+    // from the unfolded reference. The fold's bit-identity was validated for the standard GQA-6 path.
     const int unfolded_ntiles_KV = (K->ne[1] + unfolded_nbatch_fa - 1) / unfolded_nbatch_fa;
     const int force_parallel_blocks = ggml_cuda_fattn_tile_gqa6_pick_parallel_blocks(
         unfolded_max_blocks_per_sm, nsm, unfolded_ntiles_dst_eff, unfolded_ntiles_KV);

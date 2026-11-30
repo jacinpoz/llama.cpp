@@ -534,8 +534,10 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
                         // above (including why i_c may be -1); the dequantized tail values are
                         // discarded by the k_VKQ_sup guards.
                         const int i_c = (!oob_check || i < i_sup) ? i : i_sup - 1;
+                        const char * const __restrict__ row = KV + (size_t) i_c*stride_KV;
 #else
                     if (!oob_check || i < i_sup) {
+                        const char * const __restrict__ row = KV + (size_t) i*stride_KV;
 #endif // defined(RDNA2)
                         const int el = el_off + 2*j;
                         if constexpr (type_KV == GGML_TYPE_Q8_0) {
@@ -661,6 +663,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     static_assert((J/2) % cpy_ne == 0, "bad J");
 }
 
+// The nv_bfloat162 instantiation is compile-only (native-BF16 targets always build the FAST path).
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, typename T_in>
 static __device__ __forceinline__ void flash_attn_tile_load_tile(
         const T_in * const __restrict__ KV, float * const __restrict__ tile_KV, const int stride_KV, const int i_sup) {
@@ -691,6 +694,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
                     const int j = j0*(cpy_ne/2) + (stride_j == warp_size ? threadIdx.x : threadIdx.x % stride_j)*(cpy_ne/2);
 
+                    // See the half2 path above: branch on the bounds on RDNA2 only; every other target
                     // keeps the pointer-select (identical values, unchanged codegen).
                     __align__(16) T_in tmp_in[cpy_ne/2];
 #if defined(RDNA2)
@@ -733,6 +737,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
 }
 
 // Native BF16 tiles with FP32 math need the packed BF16 dot (RDNA3+, device pass only).
+// Without it, the kernel uses the F16-math path with BF16->F16 tile conversion.
 template <typename T_KV>
 static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_use_bf16() {
 #ifdef V_DOT2_F32_BF16_AVAILABLE
@@ -807,6 +812,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
+    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<T_KV>();
     using T_fast = std::conditional_t<use_bf16, nv_bfloat162, half2>;
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
@@ -948,6 +954,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     // KQ_cs == KQ chunk size, number of KQ values in j direction to store as one contiguous chunk in memory.
     // KQ is originally 2D but uses a Z-shaped 3D memory pattern like KQ[ncols/KQ_cs][DVp][KQ_cs].
 #ifdef FAST_FP16_AVAILABLE
+    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<T_KV>();
     // The packed BF16 PV reads the P pair (two rows) as two 16-byte chunks, so KQ_cs matches the F16 kernel.
     constexpr int KQ_cs = cpw < 2*cpy_ne ? cpw : 2*cpy_ne;
@@ -989,10 +996,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         // KV loop (the first cut of this) cost ~0.5-0.8 % of tile decode at depth on gfx1201/gfx1100:
         // the per-iteration test makes the compiler rematerialize `derived` out of the parameter space
         // instead of keeping it in registers, and this kernel is register-bound by design.  Hoisting
+        // it leaves the packed path's code generation as it was, so decode pays nothing.
         if (derived.cell_pos != nullptr) {
             // The query token's visibility window, constant across the i loop below.  An empty or
             // foreign cell carries the INT32_MIN sentinel, which is below every tok_lo, so it falls
             // out of the compare and becomes -INFINITY exactly like the packed entry would.  The
+            // slope factor is skipped: the derived form is rejected for ALiBi (kq_mask_derivable()),
             // so slope == 1 here.
             const int tok_lo_j = derived.tok_lo[j];
             const int tok_hi_j = derived.tok_hi[j];
@@ -1278,6 +1287,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, ggml_type type_KV> // D == head size
 __launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2),
                        ggml_cuda_fattn_tile_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_tile(
@@ -1318,6 +1328,8 @@ static __global__ void flash_attn_tile(
     const char * GGML_CUDA_RESTRICT V        = V_ptr;
     const char * GGML_CUDA_RESTRICT mask     = mask_ptr;
     const char * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
+    // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+    // per query tile on the packed path.  See launch_fattn.
     const kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
     const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
@@ -1361,6 +1373,7 @@ static __global__ void flash_attn_tile(
     const T_KV * K_h2 = (const T_KV *) (K + nb13*sequence + nb12*(head0 / gqa_ratio));
     const T_KV * V_h2 = (const T_KV *) (V + nb23*sequence + nb22*(head0 / gqa_ratio)); // K and V have same shape
 
+    // Native K/V rows for the quantized path (V4 + issue #30 item 2, elided for every other type).  The
     // tile kernel reads bf16 natively through its own type_KV, so it never needs the bf16 arm here.
     constexpr int kv_native_self = ggml_cuda_fattn_native_type_from_kernel<type_KV>();
     constexpr bool kv_is_native  = kv_native_self != FATTN_KV_NATIVE_NONE;
@@ -1528,6 +1541,8 @@ static __global__ void flash_attn_tile(
     // Main loop over KV cache:
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
 
+    // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+    // per (stream, query tile) on the packed path (one query tile per block, blockIdx.x).
     const uint32_t * kq_blocks_tile = kq_blocks;
     if (kq_blocks != nullptr && mask != nullptr) {
         const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
@@ -1558,6 +1573,7 @@ static __global__ void flash_attn_tile(
     } else {
         // Branch without out-of-bounds checks.  The last tile may extend past k_VKQ_max, where the
         // unchecked loads would read up to nbatch_fa - 1 rows past the KV data.  In a real model that
+        // stays inside the KV cache tensor's slack, but an exact-size operand (test-backend-ops) can
         // reach the neighbouring allocation.  On RDNA2 the last tile therefore takes the checked form
         // (zero-fills the tail rows and keeps them out of the softmax; the ncols2 == 1 branch has
         // always checked its tail).  The checked form used to run for the whole loop and spilled
@@ -2054,6 +2070,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 //
 // Every type that the dispatch in fattn-tile.cu can select has to be instantiated here rather than
 // implicitly in that TU.  The dispatch has an unconditional `case` per native KV type, so without
+// these declarations the dispatch TU instantiates the 6 quantized kernels for all 12 head-size
 // combinations itself -- that was 509 s of the build's 538 s wall time on a 16-core machine
 // (measured 2026-09-15, gfx1201).  Splitting them across the 12 generated files lets them compile
 // in parallel; the kernels themselves are byte-identical either way.

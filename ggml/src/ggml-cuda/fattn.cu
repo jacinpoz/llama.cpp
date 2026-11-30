@@ -266,6 +266,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     if constexpr (DKQ == 128 && DV == 128) {
         // 128-dim heads (GGML_HIP_FA_BAND_WMMA_H128=0 turns them off): the 32-column block for every query width, two output tiles
+        // for widths 5..8 (no 64-column band row for this head size yet).
         if (ggml_cuda_fattn_band_wmma_applies(cc, dst)) {
             if (ggml_cuda_fattn_band_wmma_ncols1(dst) == 4) {
                 ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 4, 8>(ctx, dst);
@@ -912,6 +913,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // (-5.6%) and hsk=576 (-7.4%) regress, so the default cap is 320 (covers Gemma4 240-head,
     // Mistral4 MLA 320; DeepSeek-MLA 576 keeps the tile kernel). End-to-end gemma-4-12b head 240
     // pp2048 +3.6%, pp4096 +6.7%, decode neutral. Set GGML_CUDA_FA_WMMA_256=0 to force
+    // the WMMA path off for heads > 128 (e.g. to compare against the tile kernel), or
     // GGML_CUDA_FA_WMMA_MAX_HEAD to override the cap.
     // read once as values: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused)
     static const bool wmma_256 = [] {
@@ -1052,6 +1054,7 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     }
     // The derived kq mask is implemented by the MMA and the tile kernels.  The vec kernel has no
     // derived arm, but it is decode/verify-only (n_tps <= 2) while the derived form only exists for
+    // prefill-shaped batches (kq_mask_derivable() rejects n_tokens <= 8), so it is unreachable there;
     // the check stays as a guard for the day that stops being true.
     if (dst->src[6] != nullptr && kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE) {
         return false;
@@ -1085,6 +1088,7 @@ static bool fattn_kq_blocks_reuse_on() {
 }
 
 // 64 KiB: a 2048-token batch at a 256K context needs ~8K words; a larger bitmap is built per layer as before
+static constexpr size_t FATTN_KQ_BLOCKS_REUSE_WORDS = 16384;
 
 void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
     if (fattn_kq_blocks_reuse_on()) {
@@ -1093,6 +1097,7 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
 }
 
 uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int64_t key[8],
+                                           const size_t n_words, cudaStream_t stream, bool & built) {
     built = true;
     auto & s = ctx.fattn_kq;
     // The call is counted in BOTH arms: with the switch off the census would otherwise read all zeros, i.e. an arm

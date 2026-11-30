@@ -759,6 +759,8 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // ggml_all_gather with a wire format (op_params[0]): 0 = native, 1 = bf16 (F32 only).  A backend that honours it
+    // (the CUDA copy-engine token-axis gather) stores fp32(bf16(x)) on every device, own slice included, so the
+    // gathered tensor stays identical on all devices; any other path (single backend, generic copies) is plain F32.
     GGML_API struct ggml_tensor * ggml_all_gather_wire(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2419,6 +2421,7 @@ extern "C" {
             struct ggml_tensor  * tbl,
             int                   page_cells);
 
+    // the page size in cells (one QSA indexer block); stored in the op params
     GGML_API void ggml_kv_pool_set_page(
             struct ggml_tensor * a,
             int                   page_cells);
@@ -2452,6 +2455,7 @@ extern "C" {
 
     // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
     // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
+    // decode indexer path.  src0 = raw indexer cache [idx_dim, n_kv, n_stream],
     // src1 = blk_cells [r*n_blocks, n_stream], src2 = rms-norm weights [idx_dim];
     // dst = [idx_dim, n_blocks*n_stream, 1], byte-identical to the per-op chain.
 
@@ -2490,6 +2494,7 @@ extern "C" {
             float                 attn_factor,
             float                 beta_fast,
             float                 beta_slow,
+            // derived-cache path (optional, pass NULL for both): src6 = the incremental
             // block-vector pool view [idx_dim, n_blocks, n_stream] (rows < the limit
             // hold pre-normed+rotated vectors and are dotted directly instead of being
             // pooled from the raw cache), src7 = I32 [2*n_stream] host range leaf with
