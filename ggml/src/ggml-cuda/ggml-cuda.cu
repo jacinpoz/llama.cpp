@@ -1847,7 +1847,7 @@ static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);  
 
 // Pinned host allocations, so GGML_CUDA_BATCH_H2D only batches sources a kernel can read directly.
 static std::mutex g_pinned_mutex;
-static std::map<uintptr_t, size_t> g_pinned_ranges;
+static std::map<uintptr_t, std::pair<size_t, ggml_backend_buffer_t>> g_pinned_ranges;
 static std::set<std::vector<ggml_cuda_h2d_entry> *> g_h2d_queues; // GGML_CUDA_BATCH_H2D queues that may hold entries
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -6115,6 +6115,8 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 
+// A compute buffer (a CPU split's output) is rewritten by the next ubatch while a queued upload may still read it, so
+// those sources keep the async-input ring snapshot.
 static bool ggml_cuda_is_pinned_range(const void * p, const size_t size) {
     std::lock_guard<std::mutex> lock(g_pinned_mutex);
     auto it = g_pinned_ranges.upper_bound((uintptr_t) p);
@@ -6122,7 +6124,9 @@ static bool ggml_cuda_is_pinned_range(const void * p, const size_t size) {
         return false;
     }
     --it;
-    return (uintptr_t) p + size <= it->first + it->second;
+    const ggml_backend_buffer_t owner = it->second.second;
+    return (uintptr_t) p + size <= it->first + it->second.first &&
+           owner != nullptr && ggml_backend_buffer_get_usage(owner) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
 }
 
 
@@ -6131,7 +6135,7 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
         // queued uploads from this buffer would read freed memory
         std::lock_guard<std::mutex> lock(g_pinned_mutex);
         const uintptr_t b = (uintptr_t) buffer->context;
-        const uintptr_t e = b + g_pinned_ranges[b];
+        const uintptr_t e = b + g_pinned_ranges[b].first;
         for (auto * q : g_h2d_queues) {
             q->erase(std::remove_if(q->begin(), q->end(), [&](const ggml_cuda_h2d_entry & x) {
                 return (uintptr_t) x.src >= b && (uintptr_t) x.src < e; }), q->end());
@@ -6186,11 +6190,15 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
 
     {
         std::lock_guard<std::mutex> lock(g_pinned_mutex);
-        g_pinned_ranges[(uintptr_t) ptr] = size;
+        g_pinned_ranges[(uintptr_t) ptr] = { size, nullptr };
     }
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
     buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
+    {
+        std::lock_guard<std::mutex> lock(g_pinned_mutex);
+        g_pinned_ranges[(uintptr_t) ptr].second = buffer;
+    }
 
     return buffer;
 }
