@@ -245,6 +245,7 @@ struct fattn_kv_native_t {
 // Dequantize the GGML_CUDA_FA_Q8_CHUNK elements starting at element `el` of a q8_0 row into
 // GGML_CUDA_FA_Q8_CHUNK/2 half2.  `el` must be a multiple of GGML_CUDA_FA_Q8_CHUNK so the chunk
 // never straddles two blocks.  Same arithmetic as convert.cu's dequantize_block_q8_0_f16.
+static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_q8_0_chunk(
         const char * const __restrict__ row, const int el, half2 * const __restrict__ dst) {
     static_assert(sizeof(block_q8_0) == QK8_0 + 2, "bad block_q8_0");
 
@@ -276,6 +277,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
     int  q[GGML_CUDA_FA_Q8_CHUNK/4];
 };
 
+static __device__ __forceinline__ void ggml_cuda_fattn_load_q8_0_chunk(
         const char * const __restrict__ row, const int el, ggml_cuda_fattn_q8_0_chunk_raw & raw) {
     static_assert(sizeof(block_q8_0) == QK8_0 + 2, "bad block_q8_0");
 
@@ -286,6 +288,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
     ggml_cuda_memcpy_1<GGML_CUDA_FA_Q8_CHUNK, 2>(raw.q, bp + sizeof(half) + off);
 }
 
+static __device__ __forceinline__ void ggml_cuda_fattn_convert_q8_0_chunk(
         const ggml_cuda_fattn_q8_0_chunk_raw & raw, half2 * const __restrict__ dst) {
     const half2 d2 = __half2half2(raw.d);
 
@@ -302,6 +305,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
 // as convert.cu's dequantize_block_q4_0: d and dm are FP32 and each value is a single F16 rounding of
 // `d * nibble + (-8*d)` (so the staged values are bit-identical to the F16 scratch the launcher
 // would have built).
+static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_q4_0_chunk(
         const char * const __restrict__ row, const int el, half2 * const __restrict__ dst) {
     static_assert(sizeof(block_q4_0) == QK4_0/2 + 2, "bad block_q4_0");
 
@@ -333,6 +337,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
 // GGML_CUDA_FA_Q8_CHUNK/2 half2.  `el` must be a multiple of GGML_CUDA_FA_Q8_CHUNK (so the chunk never
 // straddles a block, and 8 divides the 32-element block).  Same arithmetic as convert.cu's
 // dequantize_block_q4_1: (d, m) are FP32 and each value is a single F16 rounding of `d * nibble + m`.
+static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_q4_1_chunk(
         const char * const __restrict__ row, const int el, half2 * const __restrict__ dst) {
     static_assert(sizeof(block_q4_1) == 2*sizeof(half) + QK4_1/2, "bad block_q4_1");
 
@@ -363,6 +368,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
 // covers elements off..off+7, and for BOTH halves the 5th bit of element e is bit e of qh (element
 // e >= 16 takes bit e of qh, because its iqs = e - 16 indexes qh at iqs + 16).  Same arithmetic as
 // dequantize.cuh's dequantize_q5_0 + convert.cu's cast: FP32 `(v - 16) * d`, one F16 rounding.
+static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_q5_0_chunk(
         const char * const __restrict__ row, const int el, half2 * const __restrict__ dst) {
     static_assert(sizeof(block_q5_0) == sizeof(half) + sizeof(uint32_t) + QK5_0/2, "bad block_q5_0");
 
@@ -396,6 +402,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
 }
 
 // q5_1: q5_0's 5th bit with q4_1's `(d, m)`: FP32 `f * d + m`, one F16 rounding (dequantize_q5_1).
+static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_q5_1_chunk(
         const char * const __restrict__ row, const int el, half2 * const __restrict__ dst) {
     static_assert(sizeof(block_q5_1) == 2*sizeof(half) + sizeof(uint32_t) + QK5_1/2, "bad block_q5_1");
 
@@ -428,6 +435,7 @@ struct ggml_cuda_fattn_q8_0_chunk_raw {
 
 // iq4_nl: a non-linear 16-entry codebook over the same interleaved nibble layout, `d * kvalues[i]`
 // (dequantize.cuh's dequantize_iq4_nl).  Note the block is QK4_NL = 32 like the legacy types.
+static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_iq4_nl_chunk(
         const char * const __restrict__ row, const int el, half2 * const __restrict__ dst) {
     static_assert(sizeof(block_iq4_nl) == sizeof(half) + QK4_NL/2, "bad block_iq4_nl");
 
@@ -702,6 +710,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
 //   idiom the mmvq iq4_nl kernel uses); there is no bias term to correct for.
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_iq4_nl(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
 
     const block_iq4_nl * K_iq4_nl = (const block_iq4_nl *) K_c;
     GGML_UNUSED(Q_v);
@@ -1082,6 +1091,7 @@ static __device__ __forceinline__ void dequantize_V_iq4_nl(const void * __restri
             ((float *) dst)[l] = d * kvalues_iq4nl[q8[l]];
         }
     } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
     }
 }
 
@@ -1235,6 +1245,7 @@ static __global__ void flash_attn_mask_to_KV_max(
 // One warp per (stream, tile, group): all rows of the tile are scanned and `all_inf` is only kept
 // when every value is -INF, so a marked group contributes exact zeros to the online softmax.
 template <int ncols1>
+static __global__ void flash_attn_mask_to_KV_blocks(
         const half * __restrict__ mask, uint32_t * __restrict__ blocks,
         const int n_kv, const int n_tps, const int64_t s31, const int64_t s33,
         const int n_tiles, const int n_groups, const int n_streams, const int n_mask_streams) {
@@ -1290,6 +1301,7 @@ template <int ncols1>
 // thread reaches the block barrier.
 constexpr int FATTN_KQ_BLOCK_THREADS = 256;
 
+static __global__ void flash_attn_kq_derived_blocks(
         const int * __restrict__ cell_pos,
         const int * __restrict__ tok_lo, const int * __restrict__ tok_hi, const int n_tps,
         uint32_t * __restrict__ blocks,
@@ -1699,6 +1711,7 @@ static __global__ void flash_attn_combine_results(
 // One block per output row, one thread per DV element.  `acc`/`acc_meta` stay unnormalized until the
 // finalize, so the next chunk can merge into them; only the finalize divides by the rowsum.  Same
 // transition as flash_attn_combine_results / the fixups (scale both sides against the new max).
+static __global__ void flash_attn_chunk_merge(
         float  * __restrict__ acc,             // [nrows][D], unnormalized, in/out
         float2 * __restrict__ acc_meta,        // [nrows]   (max, rowsum), in/out
         const float  * __restrict__ part,      // [nrows][D]
@@ -1722,6 +1735,7 @@ static __global__ void flash_attn_combine_results(
 }
 
 // wip/fa-stage-chunking: normalize the finished accumulator into the op's output.
+static __global__ void flash_attn_chunk_finalize(
         const float  * __restrict__ acc,
         const float2 * __restrict__ acc_meta,
         float  * __restrict__ out,
@@ -1734,6 +1748,7 @@ static __global__ void flash_attn_combine_results(
 // Q pre-scaled and converted to half2 pairs, contiguous as [ne03][ne02][ne01][ne00/2]. The tile
 // kernel reads Q from here with warp-uniform loads through the cache instead of staging it in
 // shared memory; the conversion is the one the kernel did itself (scale in fp32, then to half).
+static __global__ void flash_attn_q_to_half2(
         const char * __restrict__ Q, half2 * __restrict__ Q_h2, const float scale,
         const int ne00, const int ne01, const int ne02, const int64_t nb01, const int64_t nb02, const int64_t nb03) {
     const int64_t row  = blockIdx.x; // (seq*ne02 + head)*ne01 + pos
@@ -1921,6 +1936,7 @@ void launch_fattn(
     // arena call as the whole-prefix request (so the slab's wide-aux home, --fit accounting and
     // GGML_CUDA_SLAB_STATS keep working and the arena simply never needs to be larger than the ring).
     // ONE slot suffices: the conversion of chunk c+1 and the launch of chunk c are enqueued in that
+    // order on the main stream, so the slot cannot be overwritten while the launch that reads it is
     // still in flight.  (A second slot is what an overlapped copy-stream conversion would need.)
     const int chunk_slots = 1;
     size_t ring_bytes = 0;
@@ -2249,6 +2265,7 @@ void launch_fattn(
     // registers and LDS against the WGP instead.
     if (GGML_CUDA_CC_IS_RDNA2(cc) && warp_size == 32) {
         hipFuncAttributes attr;
+        CUDA_CHECK(hipFuncGetAttributes(&attr, (const void *) fattn_kernel));
         const int nthreads        = block_dim.x * block_dim.y * block_dim.z;
         const int waves_per_block = (nthreads + warp_size - 1) / warp_size;
         const int vgprs           = std::max(8, (attr.numRegs + 7) / 8 * 8);
@@ -2674,6 +2691,7 @@ void launch_fattn(
             const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
             const size_t  q8_1_size   = rs->ne[3]*rs->ne[2] * rs->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
             bool cached = false;
+            void * y = ctx.q8_1_cache_get(had, ctx.curr_stream_no, q8_1_size, ne10, rs->ne[1], rs->ne[2], rs->ne[3],
                                           rs->nb[1]/ts, rs->nb[2]/ts, rs->nb[3]/ts, cached);
             if (!cached) {
                 q8      = (block_q8_1 *) y;
@@ -2685,6 +2703,7 @@ void launch_fattn(
                 q8_ne10 % MATRIX_ROW_PADDING == 0) {
             const int64_t q8_rows = KQV->ne[2]*KQV->ne[3];
             bool found = false;
+            void * p = ctx.q8_1_cache_get(KQV, ctx.curr_stream_no, q8_rows*q8_ne10/QK8_1*sizeof(block_q8_1),
                                           q8_ne10, KQV->ne[2], KQV->ne[3], 1, q8_ne10, q8_ne10*KQV->ne[2], q8_rows*q8_ne10, found);
             q8 = found ? nullptr : (block_q8_1 *) p;
         }

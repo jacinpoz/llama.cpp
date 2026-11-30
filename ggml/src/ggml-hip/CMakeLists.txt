@@ -91,6 +91,7 @@ endif()
 
 add_compile_definitions(GGML_USE_HIP)
 
+# GGML_USE_HIP must also be visible to the main libraries: src/llama-arch.cpp's
 # qwen4exp tensor-split gate reads it.  ggml_add_backend() only publishes the
 # GGML_USE_<backend> macro on the `ggml` target when GGML_BACKEND_DL is OFF, so
 # a dynamic-backend build (e.g. the published containers) would otherwise

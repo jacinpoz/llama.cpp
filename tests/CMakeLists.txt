@@ -299,6 +299,7 @@ set_tests_properties(test-llama-context PROPERTIES
 # full rollback range, compared against a sequential reference
 llama_test(
     test-recurrent-state-depth
+    LABEL main
     ARGS -m "${MODEL_DIR}/qwen35-dense.gguf"
 )
 set_tests_properties(test-recurrent-state-depth PROPERTIES
@@ -308,6 +309,7 @@ set_tests_properties(test-recurrent-state-depth PROPERTIES
 llama_test(
     test-recurrent-state-depth
     NAME test-recurrent-state-depth-qwen4exp
+    LABEL main
     ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf"
 )
 set_tests_properties(test-recurrent-state-depth-qwen4exp PROPERTIES

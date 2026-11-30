@@ -492,6 +492,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
 // above).  The staged values are identical to the F16 conversion's, so the rest of the kernel is
 // unchanged.
 template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
         const int stride_KV, const int el_off, const int i_sup) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
@@ -569,6 +570,7 @@ template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_paddi
 
 // v_dot2_f32_bf16, and the host pass). Compile-only on native-BF16 targets.
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile(
         const nv_bfloat162 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int stride_KV, const int i_sup) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -660,6 +662,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
 }
 
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, typename T_in>
+static __device__ __forceinline__ void flash_attn_tile_load_tile(
         const T_in * const __restrict__ KV, float * const __restrict__ tile_KV, const int stride_KV, const int i_sup) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -1754,6 +1757,8 @@ static __global__ void flash_attn_tile(
 template <bool use_logit_softcap>
 void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+extern template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<false>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<true >(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // Default ON (the delivery's default-on policy): `GGML_HIP_FA_TILE_GQA6_FOLD=0` is the kill switch, read
 // once per process.  DIAGNOSTIC.md §8 is the catalogue entry.
@@ -1770,6 +1775,7 @@ static inline void ggml_cuda_fattn_tile_gqa6_fold_census(const int cc, const int
         GGML_LOG_INFO("%s: padded GQA-6 tile fold ON (cc 0x%x, n_q %d, ncols1 1 / ncols2 8)\n", __func__, cc, n_q);
         return true;
     }();
+    (void) logged;
 }
 
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap, ggml_type type_KV>
@@ -2052,6 +2058,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 // (measured 2026-09-15, gfx1201).  Splitting them across the 12 generated files lets them compile
 // in parallel; the kernels themselves are byte-identical either way.
 #define DECL_FATTN_TILE_CASE_TYPE(DKQ, DV, T)                             \
+    template void ggml_cuda_flash_attn_ext_tile_case                      \
     <DKQ, DV, T>(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 #define DECL_FATTN_TILE_CASE(DKQ, DV)                                     \
@@ -2066,6 +2073,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 
 // Extern template declarations, prevent implicit instantiation in TUs that include the header.
 #define EXTERN_DECL_FATTN_TILE_CASE_TYPE(DKQ, DV, T)                      \
+    extern template void ggml_cuda_flash_attn_ext_tile_case               \
     <DKQ, DV, T>(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 #define EXTERN_DECL_FATTN_TILE_CASES(DKQ, DV)                             \

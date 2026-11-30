@@ -799,6 +799,7 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     return block_size_best == TOPK_MOE_ROWS_PER_BLOCK * 32;
 }
 
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
                                   const ggml_tensor *             router,
                                   ggml_tensor *                   weights,
                                   ggml_tensor *                   ids,

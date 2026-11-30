@@ -445,6 +445,8 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
 class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
 public:
     llm_graph_input_attn_k_dsa(

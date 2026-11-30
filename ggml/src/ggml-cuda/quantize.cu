@@ -454,6 +454,7 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
 // glu: x is the SWIGLU gate and the value quantized is silu(x) * up, the same float the unfused
+// unary_gated_op_kernel<op_silu> writes (up rows at stride up_s01), so the result is bit-identical.
 template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool glu = false>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
@@ -821,6 +822,8 @@ void quantize_mmq_few_id_q8_1_cuda(
 // Dense SWIGLU -> mmq down-projection feed (any ds layout): quantize silu(gate) * up without
 // materializing the GLU output.  2-D only (ne2 == ne3 == 1); same grid and chunking as
 // quantize_mmq_q8_1_cuda, so the blocks land exactly where the unfused quantize writes them.
+void quantize_mmq_q8_1_glu_cuda(
+        const float * gate, const float * up, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t gate_s01, const int64_t up_s01,
         const int64_t ne0, const int64_t ne1, const int n_chunks, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0 && gate_s01 % 4 == 0 && up_s01 % 4 == 0);
@@ -848,7 +851,9 @@ void quantize_mmq_few_id_q8_1_cuda(
     }
 }
 
+static __global__ void quantize_mmq_q8_1_swiglu(
         const float * __restrict__ gate, const float * __restrict__ up, const int32_t * __restrict__ ids,
+        void * __restrict__ vy, const int64_t ne00, const int64_t ne0, const int ne1, const int logical_n1,
         const int64_t gate_s1, const int64_t gate_st, const int64_t up_s1, const int64_t up_st) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) {
@@ -901,6 +906,8 @@ void quantize_mmq_few_id_q8_1_cuda(
     }
 }
 
+void quantize_mmq_q8_1_swiglu_cuda(
+        const float * gate, const float * up, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t ne0, const int64_t ne1, const int logical_n1,
         const int64_t gate_s1, const int64_t gate_st, const int64_t up_s1, const int64_t up_st, cudaStream_t stream) {
     GGML_ASSERT(mmq_get_q8_1_ds_layout(type_src0) == MMQ_Q8_1_DS_LAYOUT_D4);

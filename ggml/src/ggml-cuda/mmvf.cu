@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "fusion-predicates.cuh"   // ggml_cuda_sigmoid_mul_add_fusable (F2, shared with unary.cu)
 
 #include "mmb.cuh"
 #include "mmf.cuh"
@@ -508,6 +509,7 @@ static __global__ void mul_mat_vec_f(
 // Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
 template <typename T, int ncols_dst, int vblock, int rows_per_block>
 __launch_bounds__(rows_per_block*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_f_vb(
         const T * x_ptr, const float * y_ptr, float * dst_ptr, const int ncols2, const int nrows,
         const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
@@ -1490,6 +1492,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
     ggml_tensor * sig  = cgraph->nodes[i + 1];
     ggml_tensor * mul  = cgraph->nodes[i + 2];
     ggml_tensor * add  = cgraph->nodes[i + 3];
+    if (sig->op != GGML_OP_UNARY || sig->src[0] != gate || !ggml_cuda_sigmoid_mul_add_fusable(sig, mul, add)) {
         return 0;
     }
     const ggml_tensor * w = gate->src[0];

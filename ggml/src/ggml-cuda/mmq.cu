@@ -272,6 +272,7 @@ static int ggml_cuda_mmq_get_J_best(
     }
 }
 
+void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
                               const ggml_tensor * src0_0, const ggml_tensor * src0_1,
                               const ggml_tensor * ids_o) {
     GGML_ASSERT(dst0->src[1] == dst1->src[1]);
@@ -767,10 +768,12 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
+void ggml_cuda_mul_mat_q_swiglu(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * swiglu) {
     ggml_cuda_mul_mat_q(ctx, src0, swiglu, ids, dst, nullptr, swiglu);
 }
 
+void ggml_cuda_mul_mat_q_swiglu_dense(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * dst, const ggml_tensor * swiglu) {
     ggml_cuda_mul_mat_q(ctx, src0, swiglu, nullptr, dst, nullptr, swiglu, /*swiglu_dense=*/true);
 }

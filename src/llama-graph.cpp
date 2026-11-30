@@ -42,6 +42,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
     // flash attention requires an f16 mask
     const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
+void llm_graph_input_kq_derived::set_input(const llama_ubatch * ubatch) {
+bool llm_graph_input_kq_derived::can_reuse(const llm_graph_params & params) {
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");

@@ -1039,6 +1039,7 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
 // keep the upstream VDR=2 generic `vec_dot_q8_0_q8_1`).
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1_moe_impl(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
 
@@ -1055,6 +1056,7 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1_moe_impl(
 }
 
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1_moe(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
     return vec_dot_q8_0_q8_1_moe_impl<VDR_Q8_0_Q8_1_MMVQ_MOE>(vbq, bq8_1, kbx, iqs);
 }
 
@@ -1190,6 +1192,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
 // 16-element chunks that share the q8_1 block pair, the sub-scale/min pair and
 // the d8 values.
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
 
@@ -1266,6 +1269,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
 // exact-product form as vec_dot_q4_K_q8_1.  Half the per-(row, column) float work and per-row unpacking of the
 // 16-element form per weight, which is what bounds the multi-row verify kernel on gfx1100.
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4_dense(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
 
@@ -1376,6 +1380,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
 // 16-element chunks that share the q8_1 block pair, the sub-scale/min pair and
 // the d8 values.
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
 
@@ -1448,6 +1453,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4(
 // times the per-(row, column) float work and the 16-element unpacking happen, which is what bounds the multi-row
 // verify kernel on gfx1100.  Q5_K's scales/mins share Q4_K's layout, hence the identical extraction.
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4_dense(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
 
@@ -1584,6 +1590,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq_vdr2(
 // VDR=2 entry point: iqs must be even (the mmvq kernel strides kqs by VDR).
 // Processes 16 elements per call, splitting the ql/qh/u loads over two chunks.
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr2(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
 
@@ -1630,6 +1637,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr2(
 
 #if defined(GGML_CUDA_Q6K_DENSE_VDR4)
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr4_dense(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
 

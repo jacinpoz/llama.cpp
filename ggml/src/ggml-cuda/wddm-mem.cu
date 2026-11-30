@@ -64,6 +64,7 @@ bool wddm_luid(int device, LUID & out) {
     std::call_once(d.luid_once, [&] {
         hipDeviceProp_t prop;
         if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+            (void) hipGetLastError();
             return;
         }
         static_assert(sizeof(d.luid) == sizeof(prop.luid), "LUID size");
@@ -119,6 +120,7 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total) {
     }
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
         return err;
     }
     if (device < 0 || device >= WDDM_MAX_DEVICES) {
@@ -212,6 +214,7 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
     if (hipRuntimeGetVersion(&ver) == hipSuccess && version_out != nullptr) {
         *version_out = ver;
     } else {
+        (void) hipGetLastError();
     }
     return true;
 }
@@ -222,6 +225,7 @@ bool ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib) {
     const wddm_query_fn query = wddm_query();
     int device = 0;
     if (query == nullptr || hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
         return false;
     }
     if (device < 0 || device >= WDDM_MAX_DEVICES) {

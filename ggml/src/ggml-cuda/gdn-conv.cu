@@ -1,6 +1,7 @@
 #include "gdn-conv.cuh"
 #include "unary.cuh"
 #include "mmvq.cuh"
+#include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
 #include <cstdlib>
 #include <algorithm>
 
@@ -28,6 +29,7 @@ static bool gdn_conv_enabled() {
 }
 
 // tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
+static __global__ void gdn_concat_tail(const float * __restrict__ state, const float * __restrict__ x, float * __restrict__ out,
                                        const int C, const int T, const int tail_from, const int row_stride) {
     const int ncols = T + 3 - tail_from;
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -52,6 +54,7 @@ struct gdn_conv_norm_args {
 };
 
 template <bool apply_silu, int TT, bool fuse_norm = false>
+static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * __restrict__ state, const float * __restrict__ x,
         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row) {
     const int c  = blockIdx.x * 256 + threadIdx.x;
@@ -410,6 +413,7 @@ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
         return false;
     }
     gdn_conv_norm_args na;
+    return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
 }
 
 // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
