@@ -165,7 +165,7 @@ struct ggml_cuda_mmvq_capture {
     int      variant = 0;
     uint32_t grid_x = 0, grid_y = 0, grid_z = 0;
     uint32_t threads = 0;
-    alignas(16) unsigned char params[512];
+    alignas(16) unsigned char params[1024];
 };
 
 void ggml_cuda_mmvq_set_capture(ggml_cuda_mmvq_capture * cap); // nullptr: launch normally again
