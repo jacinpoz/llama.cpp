@@ -496,6 +496,7 @@ private:
     void kv_pool_layer_tables(ggml_context * ctx, uint32_t il, ggml_type type_k, ggml_type type_v,
             uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
             const char * name_tag);
+    void kv_pool_init_tables(bool no_alloc, const char * func);
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -516,6 +517,7 @@ private:
 
     std::vector<kv_layer> layers;
 
+    // parked sequences (stream 0 of a unified cache): [first cell, last cell + 1), see seq_park()
     std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
 
     // the lowest parked cell, or the cache size
