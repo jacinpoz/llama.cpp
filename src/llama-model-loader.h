@@ -79,6 +79,8 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    void plan_host_expert_placement(int n_layer_trunk);
+    void report_host_expert_placement();
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
