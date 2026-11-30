@@ -72,6 +72,7 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaGetLastError musaGetLastError
 #define cudaHostRegister musaHostRegister
 #define cudaHostRegisterPortable musaHostRegisterPortable
+#define cudaHostRegisterMapped musaHostRegisterMapped
 #define cudaHostRegisterReadOnly musaHostRegisterReadOnly
 #define cudaHostUnregister musaHostUnregister
 #define cudaLaunchCooperativeKernel musaLaunchCooperativeKernel
@@ -132,7 +133,6 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 
 // Additional mappings for MUSA graphs
 #define CUDA_SUCCESS MUSA_SUCCESS
-#define CUDA_ERROR_OUT_OF_MEMORY MUSA_ERROR_OUT_OF_MEMORY
 #define CUresult MUresult
 #define cuGetErrorString muGetErrorString
 #define cudaErrorGraphExecUpdateFailure musaErrorGraphExecUpdateFailure

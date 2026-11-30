@@ -852,6 +852,7 @@ static __global__ void rms_norm_mul_rope_f32(
     }
 }
 
+static __global__ void rms_norm_mul_rope_f32_qk_pair(const rmr_args<DQ> q, const rmr_args<DK> k) {
 template <typename D>
 static void rms_norm_mul_rope_cuda(
         const float * x, D * dst,

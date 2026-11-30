@@ -836,5 +836,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
+void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
