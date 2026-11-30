@@ -1088,7 +1088,8 @@ static int ggml_cuda_rope_fwht_count(const ggml_cgraph * cgraph, const int i, co
     bool with_v = false;
     if (allow_v && i + 8 <= cgraph->n_nodes) {
         // the plain V write folds only into a K write of its own type (r187 refuses mixed K / V cache types anyway)
-        with_v = is_row_write(cgraph->nodes[i + 6], cgraph->nodes[i + 7]) && cgraph->nodes[i + 7]->type == k_sr->type && single_use(i + 6);
+        with_v = is_row_write(cgraph->nodes[i + 6], cgraph->nodes[i + 7]) && cgraph->nodes[i + 7]->type == k_sr->type && single_use(i + 6) &&
+                 g_precomputed_nodes.count(cgraph->nodes[i + 7]) == 0;
     }
     std::vector<const ggml_tensor *> reads = { x, rope->src[1], k_sr->src[1] };
     if (rope->src[2] != nullptr) {
@@ -2542,7 +2543,8 @@ static int ggml_cuda_try_fuse_attn_prep(ggml_backend_cuda_context & ctx, ggml_cg
         }
         return ggml_cuda_op_attn_head_prep(ctx, node, mul, rope, had, nullptr) ? 4 : 0;
     }
-    if (is_had(node, 64) && i + 2 < cgraph->n_nodes && ggml_cuda_attn_prep_uses_ok(cgraph, i, 1)) {
+    if (is_had(node, 64) && i + 2 < cgraph->n_nodes && ggml_cuda_attn_prep_uses_ok(cgraph, i, 1) &&
+            !(ctx.qk_pend_graph == cgraph && ctx.qk_pend_j == i)) {
         const ggml_tensor * rsh = cgraph->nodes[i + 1];
         if (rsh->op != GGML_OP_RESHAPE || rsh->src[0] != node || ggml_node_get_use_count(cgraph, i + 1) != 1) {
             return 0;
