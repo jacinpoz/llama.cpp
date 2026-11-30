@@ -1207,11 +1207,13 @@ llama_context::llama_context(
 
         // the draft vocabulary subset belongs to this context; contexts that ask for the same N share one copy
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_vocab > 0) {
+            mtp_draft = model.mtp_draft_vocab_get(params.mtp_draft_vocab);
             if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
                 // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
                 // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
                 // head. Fit-probe contexts (no_alloc) never see an allocated head; skipping them keeps the fitting
                 // pass from allocating the subset outside its estimate
+                mtp_draft = llama_get_model(cparams.ctx_other)->mtp_draft_vocab_get(params.mtp_draft_vocab,
                         /*shared_target_head=*/true);
             }
             if (mtp_draft) {
