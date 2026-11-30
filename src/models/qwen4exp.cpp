@@ -5,6 +5,88 @@
 
 #include <algorithm>
 #include <cinttypes>
+static int qwen4exp_seqpar_rs_mask() {
+    static const int mask = [] {
+        const char * env = getenv("LLAMA_SEQPAR_RS");
+        return env != nullptr ? std::atoi(env) : 3;
+    }();
+    return mask;
+}
+
+// Once per context and message: the key is the context's cparams, not the process, because common's --fit builds a
+// trial context with the log silenced first, and a process-wide flag would be spent there.
+static bool qwen4exp_seqpar_log_first(const llama_cparams & cparams, int what) {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+}
+
+// one INFO line per context and reason when sequence parallelism does not engage; the reason text is only built for
+// the line that is logged (the predicate runs for every graph, decode included)
+static bool qwen4exp_seqpar_not_engaged(const llama_cparams & cparams, int reason, const std::function<std::string()> & why) {
+    if (qwen4exp_seqpar_log_first(cparams, reason)) {
+        LLAMA_LOG_INFO("%s: sequence parallelism not engaged: %s (logged once per reason)\n", __func__, why().c_str());
+    }
+    return false;
+}
+
+static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cparams & cparams, int64_t n_tokens) {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_SEQPAR");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    static const int64_t min_tokens_req = [] {
+        const char * env = getenv("LLAMA_SEQPAR_MIN");
+        return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 512;
+    }();
+    // The band's floor is the GRAPH's, not an arbitrary number: at or below the fused hyper-connection decode band
+    // (`nt <= HC_BF16_MAX_TOKENS`; the fused mixer and the combine ASSERT mirrored inputs in
+    // `ggml_backend_meta_get_split_state`, and `GGML_OP_HC_MIX`/`HC_COMBINE` have no token-split form), so a
+    // token-split ubatch that small builds a graph with an op the split cannot serve.  One floor for both mixer
+    // families (the Q8_0 band ends at 8) keeps the per-layer weight-type decision out of this predicate; the
+    // 9..16 band is simply not split.  Decode and verify graphs (1..n_draft+1 tokens) are below it by
+    // construction, so they can never split either.
+    static constexpr int64_t seqpar_floor = HC_BF16_MAX_TOKENS + 1;
+    static const int64_t min_tokens = min_tokens_req < seqpar_floor ? seqpar_floor : min_tokens_req;
+    if (min_tokens != min_tokens_req && qwen4exp_seqpar_log_first(cparams, 6)) {
+        LLAMA_LOG_WARN("%s: LLAMA_SEQPAR_MIN=%lld is below the supported floor of %lld tokens (a token-split "
+                       "ubatch inside the fused hyper-connection band selects ops the split cannot serve); "
+                       "using %lld\n", __func__, (long long) min_tokens_req, (long long) seqpar_floor,
+                       (long long) min_tokens);
+    }
+    // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
+    static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
+    if (!on) {
+        return qwen4exp_seqpar_not_engaged(cparams, 0, [] { return std::string("LLAMA_SEQPAR=0"); });
+    }
+    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
+    }
+    // checked before the per-layer walk below: decode and verify graphs stop here
+    if (n_tokens < std::max<int64_t>(min_tokens, 2) || (!odd_ok && n_tokens % 2 != 0)) {
+        return qwen4exp_seqpar_not_engaged(cparams, 4, [&] {
+            return "ubatch of " + std::to_string(n_tokens) + " tokens (below LLAMA_SEQPAR_MIN = " + std::to_string(min_tokens) +
+                   ", or odd with LLAMA_SEQPAR_ODD=0); decode and verify never split";
+        });
+    }
+    for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev == nullptr || !ggml_backend_dev_is_meta(dev) || ggml_backend_meta_dev_n_devs(dev) < 2) {
+            return qwen4exp_seqpar_not_engaged(cparams, 2, [&] {
+                const std::string where = dev == nullptr ? "no device" : !ggml_backend_dev_is_meta(dev) ? "1 device" :
+                                          std::to_string(ggml_backend_meta_dev_n_devs(dev)) + " devices";
+                return "layer " + std::to_string(il) + " is on " + where + ", the split needs at least 2";
+            });
+        }
+    }
+    // the drafter taps read the per-layer residual of every token
+    for (bool tap : cparams.embeddings_layer_inp) {
+        if (tap) {
+            return qwen4exp_seqpar_not_engaged(cparams, 3, [] { return std::string("a drafter reads the per-layer inputs (embeddings_layer_inp)"); });
+        }
+    }
+    return true;
+}
+
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -179,19 +261,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int64_t hc_lr  = hparams.hc_low_rank;
 
     const auto nf = nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM);
-    const int trunk_flags = nf.trunk;
-    const int mtp_flags   = nf.mtp;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
-    hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc }, trunk_flags | TENSOR_ALLOW_RESHAPE);
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
     output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-    if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
@@ -205,7 +282,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
-        if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
             if (ple_w->tensor->ne[1] < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
@@ -213,8 +289,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
-        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -222,7 +296,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
     }
 
-    auto load_block = [&](int il, int flags) {
         auto & layer = layers[il];
 
         const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;

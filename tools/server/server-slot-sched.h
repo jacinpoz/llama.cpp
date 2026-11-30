@@ -95,6 +95,8 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
+    common_state_data take(size_t n);
+    void recycle(common_state_data && buf);
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // lora_new: the lora config of the new prompt, the states made with another config are skipped

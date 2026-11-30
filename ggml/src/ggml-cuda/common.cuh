@@ -1389,6 +1389,7 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size);
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1425,6 +1426,7 @@ struct ggml_backend_cuda_context {
 
     explicit ggml_backend_cuda_context(int device);
 
+        size_t size   = 0;
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
     ~ggml_backend_cuda_context();

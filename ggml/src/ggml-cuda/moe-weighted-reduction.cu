@@ -1,5 +1,6 @@
 #include "moe-weighted-reduction.cuh"
 
+typedef float moe_nt_f4 __attribute__((ext_vector_type(4)));
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
                                                   const float * __restrict__ expert_scale,
                                                   const float * __restrict__ weights,

@@ -6897,6 +6897,8 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
+int ggml_backend_cuda_transport_bufs(void) {
+void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_bytes) {
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,

@@ -415,6 +415,13 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_FLASH_ATTN_QSA,
+        GGML_OP_KV_POOL,
+        GGML_OP_INDEXER_TOPK,
+        GGML_OP_INDEXER_SCORE,
+        GGML_OP_INDEXER_FILL,
+        GGML_OP_HC_MIX,
+        GGML_OP_HC_COMBINE,
 
         GGML_OP_UNARY,
 
@@ -432,6 +439,8 @@ extern "C" {
         GGML_OP_GLU,
 
         GGML_OP_SLEEP,
+        GGML_OP_ALL_GATHER,
+        GGML_OP_TOKEN_SCATTER,
 
         GGML_OP_COUNT,
     };
@@ -737,6 +746,36 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_dup_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // The result holds the WHOLE input on every backend.
+    //
+    // On a single backend this is a plain copy (GGML_OP_DUP).  On a Meta (tensor-parallel) device it is
+    // the collective the split state cannot otherwise express: the input may be split along its axis 0
+    // (each backend holds a slice) and the output is MIRRORED, so every backend holds all of it and ops
+    // that need the whole tensor -- a reduction along the split axis such as TOP_K over a vocab-split
+    // logits row -- can run locally without a cross-device reduction.
+    GGML_API struct ggml_tensor * ggml_all_gather(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // ggml_all_gather with a wire format (op_params[0]): 0 = native, 1 = bf16 (F32 only).  A backend that honours it
+    GGML_API struct ggml_tensor * ggml_all_gather_wire(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   wire);
+
+    // Sequence parallelism (token split) on a Meta (tensor-parallel) device.  The result has the shape of
+    // `a`, and on a single backend it is a plain copy.  On a Meta device it is split along the token axis
+    // (the last dim of `a` with ne > 1, recorded in op_params[0]) into equal per-device halves:
+    //   - when `a` is the partial sum that ends a reduction segment (the node right before this one) and
+    //     `allow_reduce_scatter` is set, the meta backend replaces that segment's all-reduce by a
+    //     reduce-scatter that writes each device's token slice of the sum;
+    //   - otherwise (a mirrored input) each device copies its own token slice (op_params[1] = the first
+    //     token of the slice, set per device by the meta backend; 0 on a single backend).
+    GGML_API struct ggml_tensor * ggml_token_scatter(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            bool                  allow_reduce_scatter);
 
     GGML_API struct ggml_tensor * ggml_add(
             struct ggml_context * ctx,
@@ -2283,6 +2322,187 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Frontend hint: attention ops are distributed across devices (tensor split / tensor parallel).
+    // friendly instead of compute-optimal for a whole card.  Set once per context; default false.
+    GGML_API void ggml_set_fa_tensor_parallel(bool enable);
+    GGML_API bool ggml_get_fa_tensor_parallel(void);
+    // kq mask derived from compact state: when cell_pos/tok_lo/tok_hi are given, the mask tensor
+    // may be NULL and each cell's value is derived in the kernel as
+    //     cell_pos[cell] >= tok_lo[token] && cell_pos[cell] <= tok_hi[token]  ->  0.0f, else -INF
+    // with cell_pos == INT32_MIN marking a cell that is always dropped (empty or foreign).
+    // cell_pos is I32[n_kv], tok_lo/tok_hi are I32[n_tps] - the same row order the mask would use.
+            struct ggml_tensor * a,
+            struct ggml_tensor * cell_pos,
+            struct ggml_tensor * tok_lo,
+            struct ggml_tensor * tok_hi);
+
+    // qwen4exp QSA sparse attention: attend only over the cells that the
+    // indexer's top-k names, instead of the whole KV cache.  The mask is the
+    // base kq_mask and is gathered in-kernel at the idx positions.
+    GGML_API struct ggml_tensor * ggml_flash_attn_qsa(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * cell_vis,
+            struct ggml_tensor  * q_vis);
+
+    // Both must be the F16 tensors built by the reshape/permute/cont pack helpers; passing
+    // NULL,NULL restores the VEC kernel (the packed srcs are optional).
+    // HC_MIX output layout: planar stores the n_tokens mixed rows first, then the n_tokens inject rows
+    // ([n_embd, T] then [hc, T]) instead of one [n_embd + hc] row per token, so both outputs are
+    // contiguous views (no copy before batched consumers).  Same bytes; identical at T == 1.
+    GGML_API void ggml_hc_mix_set_planar(struct ggml_tensor * a);
+
+            struct ggml_tensor * a,
+            struct ggml_tensor * packed_keys,
+            struct ggml_tensor * packed_values);
+
+            struct ggml_tensor * a,
+            enum ggml_prec       prec);
+
+    GGML_API enum ggml_prec ggml_flash_attn_qsa_get_prec(
+            const struct ggml_tensor * a);
+
+    // wip/kv-residency (TODO #118) B-A: give the sparse reader a SEPARATE K/V position list, so the
+    // cells' K/V can live in a compact page pool while the mask / visibility keys stay indexed by
+    // the original cell number.  `kv_idx` has idx's shape and type; NULL = K/V at idx (the shipped
+    // behaviour, byte-identical).
+            struct ggml_tensor * a,
+            struct ggml_tensor * kv_idx);
+
+    // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
+    //
+    // The attention KV lives in two places: `mirror_k`/`mirror_v` are the AUTHORITATIVE,
+    // cell-indexed copies (pinned host memory, one full cache each), and `pool_k`/`pool_v` are a
+    // compact device pool of `n_pages` pages of `page_cells` cells each.  `tbl[block]` is the page
+    // table (the slot holding that block, or -1) and `inv[slot]` its inverse (-1 when the slot is
+    // free).  For every selected cell id in `ids` this op
+    //   * writes its POOL position into dst (the K/V position list the reader uses),
+    //   * claims a slot for a block that is not resident (evicting the slot's previous block),
+    //   * and copies the claimed page (and every page a cell in `wids` was just written to) from
+    //     the mirror into the pool.
+    // The writers write the mirror only, so no invalidation is ever needed: a page that receives a
+    // write is re-filled from the mirror here, and a miss is filled from the mirror before the
+    // attention reads it.  `ctr` is a 4-int device counter (claim cursor, miss count, fills, ids).
+    // `wids` is the I64 cell list the batch just wrote (NULL = no dirty pages).
+    GGML_API struct ggml_tensor * ggml_kv_pool(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * tbl,
+            struct ggml_tensor  * inv,
+            struct ggml_tensor  * ctr,
+            struct ggml_tensor  * mirror_k,
+            struct ggml_tensor  * mirror_v,
+            struct ggml_tensor  * pool_k,
+            struct ggml_tensor  * pool_v,
+            struct ggml_tensor  * wids,
+            struct ggml_tensor  * use);
+
+    // ours: the attendance pool's DROP form (same op, op param 1 = 1).  A batch that writes the KV mirror
+    // without resolving through the pool (a prefill chunk, a dense-arm batch) leaves any resident copy of the
+    // pages it wrote stale; this unmaps them (tbl[cell / page_cells] = -1), so the next resolve claims them
+    // again and fills them from the mirror.  `wids` is the I64/I32 cell list the batch wrote.
+    GGML_API struct ggml_tensor * ggml_kv_pool_drop(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * wids,
+            struct ggml_tensor  * tbl,
+            int                   page_cells);
+
+            struct ggml_tensor * a,
+            int                   page_cells);
+
+    // fused expand + mask + top-k for the indexer: value[c] = score[cell_blk[c]] + additive[c]
+    // src0: block scores [n_blocks, n_tps, n_stream] F32
+    // src1: cell -> block map [n_kv, n_stream] I32
+    // src2: per-cell additive [n_kv, n_tps, n_stream] F16 or F32 (attention mask or bias), or
+    //       NULL when the additive is derived from src3/src4 (see below)
+    // src3: per-cell positions [n_kv, n_stream] I32, or NULL (derived visibility: the position of
+    //       the cell in this stream's sequence, -1 for an empty or foreign cell; the kernel then
+    //       adds 0 for a visible cell and -INFINITY for a hidden one, replacing src2)
+    // src4: per-token query positions [n_tps, n_stream] I32, or NULL (required with src3)
+    // src5: per-block bias state [n_blocks, n_stream] I32, or NULL (derived per-block bias: -1 for
+    //       a block that is not complete for this stream, INT32_MAX for the spare block holding
+    //       the unpooled tail cells, else the position of the block's first cell; the caller must
+    //       then NOT add the per-block bias into score0 itself)
+    // src6: per-token tail start [n_tps, n_stream] I32, or NULL (required with src5)
+    // k:   number of top cells to return
+    GGML_API struct ggml_tensor * ggml_indexer_top_k(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * cell_blk,
+            struct ggml_tensor  * additive,
+            struct ggml_tensor  * cell_pos,
+            struct ggml_tensor  * q_pos,
+            struct ggml_tensor  * blk_idx,
+            struct ggml_tensor  * blk_tail,
+            struct ggml_tensor  * blk_cells,
+            int                   k);
+
+    // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
+    // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
+    // src1 = blk_cells [r*n_blocks, n_stream], src2 = rms-norm weights [idx_dim];
+    // dst = [idx_dim, n_blocks*n_stream, 1], byte-identical to the per-op chain.
+
+
+    // Fused indexer block pool -> norm -> rope -> score (qwen4exp QSA decode): ONE op
+    // replaces the per-token chain get_rows -> pool -> scale -> rms_norm -> rope_multi
+    // -> score mul_mat -> relu -> head-sum -> bias add.  src0 = raw indexer cache view
+    // [idx_dim, n_kv, n_stream], src1 = blk_cells [r*n_blocks, n_stream],
+    // src2 = blk_pos [4*n_blocks*n_stream], src3 = rotated/normed indexer query
+    // [idx_dim, n_idx_h*n_tps, n_stream], src4 = norm weights [idx_dim],
+    // src5 = per-block bias [n_blocks, n_tps, n_stream]; the remaining args replicate
+    // the ggml rope call's parameters.  dst = [n_blocks, n_tps, n_stream],
+    // byte-identical to the per-op chain's post-bias score.
+    // The cache key types the fused indexer ops accept: F32/BF16/F16 natively and Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL
+    // through ggml's own dequantizers (the same values the per-op chain's get_rows produces).  One predicate for the
+    // constructors, the CUDA kernels' _supported checks and the memory layer's derived-cache pool.
+    GGML_API bool ggml_indexer_key_type_supported(enum ggml_type type);
+
+    GGML_API struct ggml_tensor * ggml_indexer_score(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * blk_cells,
+            struct ggml_tensor  * blk_pos,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * bias,
+            int                   r,
+            int                   n_dims,
+            const int           * sections,
+            int                   mode,
+            int                   n_ctx_orig,
+            // block-vector pool view [idx_dim, n_blocks, n_stream] (rows < the limit
+            // hold pre-normed+rotated vectors and are dotted directly instead of being
+            // pooled from the raw cache), src7 = I32 [2*n_stream] host range leaf with
+            // the per-stream derived limit in rows [n_stream, 2*n_stream).
+            struct ggml_tensor  * pool,
+            struct ggml_tensor  * rng);
+
+    // Incremental derived-cache fill (qwen4exp QSA decode waste fix): ONE op computes the
+    // pooled + rms-normed + ROTATED vector of the blocks in the per-step range [from, lim)
+    // (src5 = I32 [2*n_stream] host leaf, from in rows [0, n_stream), lim in
+    // [n_stream, 2*n_stream)) and writes them into the pool view `dst` (src6).  The kernel
+    // replicates ggml_indexer_score's pool/norm/rope F32 arithmetic byte-exactly, so a pool
+    // row equals what the score would pool from the raw cache - the byte-toggle contract.
+    // src0 = raw indexer cache view, src1 = blk_cells, src2 = blk_pos, src3 = norm weights,
+    // src4 = the range leaf; the rope parameters follow ggml_indexer_score.
+    GGML_API struct ggml_tensor * ggml_indexer_fill(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * blk_cells,
+            struct ggml_tensor  * blk_pos,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * rng,
+            struct ggml_tensor  * pool,
+            int                   r,
+            int                   n_dims,
+            const int           * sections,
+            int                   mode,
+            int                   n_ctx_orig,
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,
@@ -2421,6 +2641,10 @@ extern "C" {
     // snapshots, most-recent first (slot 0 = final state, slot s = state s tokens back). K == 1
     // keeps only the final state; when n_tokens < K only slots 0..n_tokens-1 are written.
     // when n_tokens > K only slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
+    //
+    // n_rs_batch is the largest per-seq batch that can be rolled back into (0 = unset). Backends
+    // with a chunked prefill kernel may skip writing the snapshots for a batch above this bound,
+    // because such a batch is never rolled back into.
     GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2429,7 +2653,8 @@ extern "C" {
             struct ggml_tensor  * g,
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
-            int64_t               K);
+            int64_t               K,
+            int64_t               n_rs_batch);
 
     // DSA lightning indexer
     //
@@ -2517,6 +2742,50 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+    // hc_mix: fused hyper-connection mixer (qwen4exp / Flash-Next decode).
+    // x [n_embd, hc, n_tokens] F32 (the raw hc residual) -> dst [n_embd + hc,
+    // n_tokens] whose head is mixed [n_embd, n_tokens] and whose tail is the
+    // inject scatter [hc, n_tokens] (the model views both out of the one
+    // tensor; the combine consumes the inject view). The op runs the grouped
+    // RMSNorm over each stream (eps in op_params), the gamma scale (w_norm),
+    // the two Q8_0 LoRA products with silu/sigmoid gating, the stream
+    // collapse, and the F32 inject product:
+    //   xn     = rms(x) * w_norm
+    //   lo     = silu(w_down^T xn / hc)
+    //   gate   = sigmoid(w_up^T lo)
+    //   mixed  = (1/hc) * sum_c xn * gate
+    //   inject = w_inject^T xn / hc (w_inject may be null: no tail, no inject)
+    // Bit-exactness: the CUDA kernels mirror the unfused ops (rms_norm_f32,
+    // the gamma MUL rounding, the mmvq Q8_0 accumulation at M = 1, and the
+    // mmvf float2-pair FMA accumulation for the F32 inject), so mixed and
+    // inject are byte-identical to the unfused chain outputs.  The 1/hc on
+    // `inject` is build_hc_mix's SCALE: the tail is the *scatter logit* the
+    // combine consumes, not the raw dot product.
+    GGML_API struct ggml_tensor * ggml_hc_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w_norm,
+            struct ggml_tensor  * w_down,
+            struct ggml_tensor  * w_up,
+            struct ggml_tensor  * w_inject,
+            int64_t               hc,
+
+    // hc_combine: fused hyper-connection residual combine (qwen4exp /
+    // Flash-Next decode). residual [n_embd, hc, n_tokens] -> same shape:
+    //   w[c] = 2 * sigmoid(inject[c])               (per stream)
+    //   out[r, c] = residual[r, c] + block_out[r] * w[c]
+    // which is the SIGMOID+SCALE+REPEAT+MUL+ADD chain of build_hc_combine, with
+    // `inject` the scatter logit that chain is handed: the 1/hc is already in it
+    // (build_hc_mix's SCALE, or ggml_hc_mix's inject tail), exactly as it is for
+    // the unfused chain.  The kernel keeps each op's rounding (separate MUL
+    // and ADD results, no FMA contraction) so decode stays bit-exact vs the
+    // unfused chain.
+    GGML_API struct ggml_tensor * ggml_hc_combine(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * block_out,
+            struct ggml_tensor  * inject,
+            int64_t               hc);
 
     // custom operators
 
@@ -2695,6 +2964,8 @@ extern "C" {
     GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
     GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
     GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
+    // the graph's leaf count: the scheduler's per-tensor tables are indexed for nodes AND leafs
+    GGML_API int                   ggml_graph_n_leafs(struct ggml_cgraph * cgraph);
 
     GGML_API void   ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor);
 

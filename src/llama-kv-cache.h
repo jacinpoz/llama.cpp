@@ -339,6 +339,7 @@ private:
 
     std::vector<kv_layer> layers;
 
+    void park_move(uint32_t src, uint32_t dst, uint32_t n);
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
