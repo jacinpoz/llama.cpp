@@ -125,6 +125,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #endif
+#include "ggml-cuda-try-fuse.cuh"
 #include "ggml-cuda-vmm.h"
 #include "ggml-cuda-vmm-region.h"
 #include "ggml-cuda-moe-cache-hooks.cuh"
@@ -4966,6 +4967,7 @@ static const bool g_cuda_splice_env_on = [] {
 static int64_t g_gc_pre_us = 0;    // graph_compute before evaluate_and_capture (q8_1 clear, graph-key probe)
 static int64_t g_ev_pre_us = 0;    // evaluate_and_capture before the main node loop (concurrent events, alloc)
 static int64_t g_ev_rest_us = 0;   // the main node loop + evaluate_and_capture's tail
+static int64_t g_fuse_us = 0;      // inside ggml_cuda_try_fuse
 static int64_t g_fwd_us = 0;       // inside ggml_cuda_compute_forward
 static int64_t g_fuse_calls = 0, g_fwd_calls = 0, g_loop_start = 0;
 // per-op-type attribution of the forward cost
@@ -5934,6 +5936,8 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     return true;
 }
 
+// The fusion dispatcher (and the matchers it needs, e.g. ggml_cuda_should_fuse_mul_mat_vec_f and
+// ggml_cuda_rdna3_5_dense_glu_disabled) lives in ggml-cuda-try-fuse.cu; declared in ggml-cuda-try-fuse.cuh.
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 static int ggml_cuda_try_gdn_cache_fusion(
@@ -5982,6 +5986,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
 // and leave the matmul itself unchanged.  Their kernels are row-generic, so on RDNA4 and RDNA3_0 the verify band
 // (2..8 tokens) takes them too; the quantized values are the ones quantize_q8_1 would write, so W = 1..8
 // stay bit-identical.  GGML_CUDA_FUSE_Q8_1_VERIFY=0 turns it off.
+// `ggml_cuda_should_fuse_mul_mat_vec_q()` and `ggml_cuda_match_shared_expert()` live in mmvq.cu now
 // (block 09 extracted them for the shared-expert fusion); declared in mmvq.cuh.  Upstream's two later
 // refinements -- the VOLTA floor and the few-row-MMQ early-out -- are carried in mmvq.cu's copies.
     // src must be this gdn's snapshot tail (contiguous, at the tail offset)
@@ -5991,6 +5996,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     }
 
 // The weight scale that scale_node (MUL) applies to the output of mm_node (MUL_MAT), or nullptr.
+// Shared by ggml_cuda_try_fuse and graph_optimize so that both accept the same patterns.
 static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
     const bool scale_lhs_mm = scale_node->src[0] == mm_node;
     const bool scale_rhs_mm = scale_node->src[1] == mm_node;
@@ -8673,16 +8679,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (fuse_gdn_state_gather && node->op == GGML_OP_GET_ROWS &&
+                    ggml_cuda_gdn_gather_candidate(cgraph, i) != nullptr) {
                     bool deferrable;
                     if (gdn_gather_index_mode == 0) {
+                        deferrable = ggml_cuda_gdn_state_gather_deferrable(cgraph, i);
                     } else {
                         if (!gdn_gather_index.built) {
+                            ggml_cuda_gdn_gather_index_build(cgraph, gdn_gather_index);
                         }
+                        deferrable = ggml_cuda_gdn_state_gather_deferrable(cgraph, i, gdn_gather_index);
+                        if (gdn_gather_index_mode == 2 && deferrable != ggml_cuda_gdn_state_gather_deferrable(cgraph, i)) {
                             GGML_ABORT("GDN gather index mismatch at node %d (%s): index %d, walk %d",
                                        i, node->name, (int) deferrable, (int) !deferrable);
                         }
                     }
                     if (!deferrable && gdn_gather_index_mode != 0) {
+                        deferrable = ggml_cuda_gdn_conv_gather_deferrable(cgraph, i, gdn_gather_index);
                     }
                     if (!deferrable && gdn_gather_index_mode != 0) {
                         deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
@@ -9461,6 +9473,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion) {
         // Q-norm attention (Qwen3, Qwen3-MoE): the model graph runs the Q projection and its RMS_NORM, MUL, ROPE before
         // the V and K projections, so the Q GEMV cannot join the V / K row concat and the allocator hands the Q chain's
+        // freed buffers to V / K, which stops the Q / K norm+rope pair (ggml_cuda_qk_pair_k_at).  Move the V / K
         // projections (MUL_MAT + RESHAPE / VIEW, which read none of the Q nodes) in front of the Q projection: the same
         // nodes, one stream, so the results are bit-identical.  Structural only (no data pointers yet), every ubatch
         static const bool qk_rotate = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE"); return e == nullptr || atoi(e) != 0; }();

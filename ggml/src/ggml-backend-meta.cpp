@@ -3604,6 +3604,7 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     return bw;
 }
 
+// The fused per-device kernels (see ggml_cuda_try_fuse) must not write into a
 // source they still read. The scheduler allocates the graph's tensors before
 // the Meta backend dispatches the per-device subgraphs, so the CUDA-side
 // graph_optimize (which registers the alloc deps against the scheduler's

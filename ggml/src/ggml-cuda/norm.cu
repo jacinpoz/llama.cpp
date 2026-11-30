@@ -1508,6 +1508,7 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
         if (!(n->src[0] == mul || n_src1 == mul)) {
             continue;
         }
+        if (n->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
                 ggml_cuda_op_add_rms_norm_q8_1(ctx, node, norm, mul)) {
             return 2;
         }
@@ -1542,6 +1543,7 @@ int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
         const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
         if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) &&
                 node->ne[0] % QK8_1 == 0 &&
+                ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
                 mmid_single) {
             ggml_cuda_op_rms_norm_q8_1(ctx, node, mul);
             return 1;

@@ -4196,6 +4196,7 @@ struct test_hc_mix : public test_case {
 
     double max_nmse_err() override { return 1e-3; }
 
+    ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hc_dim = n_embd*hc;
         ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_tensor * w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc_dim);
@@ -4239,6 +4240,7 @@ struct test_hc_combine : public test_case {
     test_hc_combine(int64_t n_embd = 256, int64_t hc = 4, int64_t n_tokens = 1, bool bcast = false)
         : n_embd(n_embd), hc(hc), n_tokens(n_tokens), bcast(bcast) {}
 
+    ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t nt_bo = bcast ? 1 : n_tokens;
         ggml_tensor * residual  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_tensor * block_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, nt_bo);
@@ -4286,6 +4288,7 @@ struct test_hc_combine_mix : public test_case {
                         ggml_type wtype = GGML_TYPE_BF16)
         : n_embd(n_embd), hc(hc), hc_lr(hc_lr), n_tokens(n_tokens), inject(inject), wtype(wtype) {}
 
+    ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hc_dim = n_embd*hc;
         ggml_tensor * residual  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_tensor * block_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -8082,6 +8085,7 @@ struct test_indexer_topk_block : public test_case {
     double max_err() override { return 0.0; }
     bool run_whole_graph() override { return true; }
 
+    ggml_tensor * build_graph(ggml_context * ctx) override {
         score_t     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
         cell_blk_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
         cell_pos_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
@@ -9785,6 +9789,7 @@ struct test_flash_attn_qsa : public test_case {
                         int64_t n_top_k = 64, ggml_type type_KV = GGML_TYPE_F16, bool qsa3 = false)
         : hsk(hsk), nh(nh), nh_kv(nh_kv), n_kv(n_kv), n_tps(n_tps), n_top_k(n_top_k), type_KV(type_KV), qsa3(qsa3) {}
 
+    ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
 
         // the same layouts the model builds (see fattn-qsa.cuh)
