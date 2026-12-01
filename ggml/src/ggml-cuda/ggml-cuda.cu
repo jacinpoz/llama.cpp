@@ -10141,6 +10141,18 @@ static void ggml_cuda_verify_conv_fallback(ggml_backend_cuda_context & ctx, cons
 // Replay-mode verify conv (build_conv_state_replay, one sequence, T = 2..MK_GDN_MAX_T): one kernel at the SSM_CONV node
 // reads the window from the cache row through both gathers' ids, writes the SILU output and the stored tail. The gathers,
 // the CONCAT, the store CPY, the CONT and the SILU launch nothing. GGML_CUDA_VERIFY_CONV_REPLAY=0: off.
+static bool ggml_cuda_verify_conv_replay_enabled() {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_VERIFY_CONV_REPLAY"); return e == nullptr || atoi(e) != 0; }();
+    return enabled;
+}
+
+// The structure alone, no data pointers: graph_optimize registers its alloc deps from it.
+struct ggml_cuda_verify_conv_replay_pattern {
+    int i_win, i_cat, i_cpy, i_cont, i_conv;
+    const ggml_tensor * gr, * ids, * cache, * win, * cols, * cat, * x, * cpy, * dst, * cont, * conv, * silu, * kern;
+    int64_t C, T, tail_from, n_dst, hist_offs, row_stride;
+};
+
 // Data pointers are read at the launch: a fusion between the match and the conv may redirect x to private memory.
 struct ggml_cuda_verify_conv_replay_plan {
     ggml_cuda_gdn_conv_replay_params p;
@@ -10152,10 +10164,11 @@ struct ggml_cuda_verify_conv_replay_plan {
     int                 i_skip[6];  // the skipped nodes and the conv
 };
 static thread_local ggml_cuda_verify_conv_replay_plan g_verify_conv_replay = {};
+static thread_local bool g_verify_conv_replay_told = false;   // the take line of this graph is printed
 
-// Returns nullptr when taken, else why not. *candidate is false for a GET_ROWS that is no conv history gather.
-static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgraph, const int i, bool * candidate,
-        ggml_cuda_verify_conv_replay_plan & plan) {
+// Returns nullptr when the pattern is there, else why not. *candidate is false for a GET_ROWS that is no conv history gather.
+static const char * ggml_cuda_verify_conv_replay_pattern_at(const ggml_cgraph * cgraph, const int i, bool * candidate,
+        ggml_cuda_verify_conv_replay_pattern & m) {
     constexpr int64_t d_conv = mk_gdn_conv<1>::d_conv;
     const int n_nodes = cgraph->n_nodes;
     const ggml_tensor * gr = cgraph->nodes[i];
@@ -10167,19 +10180,17 @@ static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgrap
             i_win = k;
         }
     }
-    if (i_win < 0) {
+    if (gr->op != GGML_OP_GET_ROWS || i_win < 0) {
         return "no window gather";
     }
     *candidate = true;
-    if (!g_verify_gdn_single_stream) {
-        return "several streams";
-    }
 
     const ggml_tensor * cache = gr->src[0];
     const ggml_tensor * ids   = gr->src[1];
     const ggml_tensor * root  = ggml_cuda_view_root(cache);
     if (gr->type != GGML_TYPE_F32 || gr->ne[1] != 1 || gr->ne[2] != 1 || gr->ne[3] != 1 || ids->type != GGML_TYPE_I32 ||
-            ggml_nelements(ids) != 1 || cache->type != GGML_TYPE_F32 || cache->nb[0] != sizeof(float) || cache->ne[0] != gr->ne[0]) {
+            ggml_nelements(ids) != 1 || cache->type != GGML_TYPE_F32 || cache->nb[0] != sizeof(float) || cache->ne[0] != gr->ne[0] ||
+            root->op != GGML_OP_NONE || (cache != root && cache->view_offs != 0)) {
         return "not a one-sequence history gather";
     }
     if (!(ggml_cuda_view_root(ids)->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -10190,7 +10201,7 @@ static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgrap
     const ggml_tensor * hist = win->src[0];
     const ggml_tensor * cols = win->src[1];
     const int64_t C = win->ne[0];
-    const int64_t hist_offs = (const char *) hist->data - (const char *) gr->data;
+    const int64_t hist_offs = hist->view_src == gr ? (int64_t) hist->view_offs : -1;
     if (win->type != GGML_TYPE_F32 || win->ne[1] != d_conv - 1 || win->ne[2] != 1 || win->ne[3] != 1 || !ggml_is_contiguous(win) ||
             hist->type != GGML_TYPE_F32 || hist->ne[0] != C || hist->ne[2] != 1 || hist->ne[3] != 1 ||
             hist->nb[0] != sizeof(float) || hist->nb[1] != C*sizeof(float) || hist_offs < 0 ||
@@ -10253,7 +10264,7 @@ static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgrap
     if (tail->op != GGML_OP_VIEW || tail->view_src != cat || tail->type != GGML_TYPE_F32 || tail->ne[0] != C ||
             tail->ne[2] != 1 || tail->ne[3] != 1 || tail->nb[1] != cat->nb[1] || tail->view_offs % cat->nb[1] != 0 ||
             tail_from + n_dst != T + d_conv - 1 || cpy->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-            dst->data == nullptr || !ggml_is_contiguous(dst) || !ggml_are_same_shape(dst, tail) ||
+            !ggml_is_contiguous(dst) || !ggml_are_same_shape(dst, tail) ||
             ggml_node_get_use_count(cgraph, i_cpy) != 0 || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return "store shape";
     }
@@ -10266,9 +10277,8 @@ static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgrap
     }
     // thread c touches only channel c of the history row and of dst
     const int64_t row_stride = cache->nb[1]/sizeof(float);
-    const int64_t dst_offs   = (const char *) dst->data - (const char *) root->data;
-    if (ggml_cuda_view_root(dst) != root || cache->data != root->data || dst_offs < 0 || dst_offs % (C*sizeof(float)) != 0 ||
-            hist_offs % (C*sizeof(float)) != 0 || row_stride % C != 0) {
+    if (dst->view_src != root || dst->view_offs % (C*sizeof(float)) != 0 || hist_offs % (C*sizeof(float)) != 0 ||
+            row_stride % C != 0) {
         return "store not channel-aligned with the history";
     }
     if (cont->type != GGML_TYPE_F32 || cont->ne[0] != T + d_conv - 1 || cont->ne[1] != C ||
@@ -10295,8 +10305,33 @@ static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgrap
         return "a skipped tensor has another use";
     }
 
+    m = { i_win, i_cat, i_cpy, i_cont, i_conv, gr, ids, cache, win, cols, cat, x, cpy, dst, cont, conv, silu, kern,
+          C, T, tail_from, n_dst, hist_offs, row_stride };
+    return nullptr;
+}
+
+// Returns nullptr when taken, else why not.
+static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgraph, const int i, bool * candidate,
+        ggml_cuda_verify_conv_replay_plan & plan) {
+    ggml_cuda_verify_conv_replay_pattern m;
+    const char * why = ggml_cuda_verify_conv_replay_pattern_at(cgraph, i, candidate, m);
+    if (why != nullptr) {
+        return why;
+    }
+    if (!g_verify_gdn_single_stream) {
+        return "several streams";
+    }
+    const ggml_tensor * root = ggml_cuda_view_root(m.cache);
+    if (m.dst->data == nullptr || m.x->data == nullptr || m.silu->data == nullptr) {
+        return "not allocated";
+    }
+    const ggml_tensor * skip[] = { m.win, m.cat, m.cpy, m.cont, m.silu, m.conv };
+    auto skipped = [&](const ggml_tensor * t) {
+        return std::find(std::begin(skip), std::end(skip), t) != std::end(skip);
+    };
+
     // the history read and the store move to the SSM_CONV node, the x read too
-    for (int k = i + 1; k < i_conv; ++k) {
+    for (int k = i + 1; k < m.i_conv; ++k) {
         const ggml_tensor * t = cgraph->nodes[k];
         if (!ggml_cuda_node_runs(t) || skipped(t)) {
             continue;
@@ -10309,62 +10344,62 @@ static const char * ggml_cuda_verify_conv_replay_match(const ggml_cgraph * cgrap
                 return "the cache is read before the conv";
             }
         }
-        if (k > i_cat && ggml_cuda_tensors_overlap(t, x)) {
+        if (k > m.i_cat && ggml_cuda_tensors_overlap(t, m.x)) {
             return "x is overwritten before the conv";
         }
     }
-    for (const ggml_tensor * r : { x, kern, root, ggml_cuda_view_root(ids), ggml_cuda_view_root(cols) }) {
-        if (ggml_cuda_tensors_overlap(silu, r)) {
+    for (const ggml_tensor * r : { m.x, m.kern, root, ggml_cuda_view_root(m.ids), ggml_cuda_view_root(m.cols) }) {
+        if (ggml_cuda_tensors_overlap(m.silu, r)) {
             return "the SILU output overlaps an input";
         }
     }
-    for (const ggml_tensor * r : { x, kern, silu }) {
-        if (ggml_cuda_tensors_overlap(dst, r)) {
+    for (const ggml_tensor * r : { m.x, m.kern, m.silu }) {
+        if (ggml_cuda_tensors_overlap(m.dst, r)) {
             return "the store overlaps x, the taps or the SILU output";
         }
     }
 
     ggml_cuda_gdn_conv_replay_params & p = plan.p;
     p = {};
-    p.hist       = (const float *) root->data + hist_offs/sizeof(float);
-    p.row_ids    = (const int32_t *) ids->data;
-    p.row_stride = row_stride;
-    p.cols       = (const int32_t *) cols->data;
-    p.w          = (const float *) kern->data;
-    p.C          = (int) C;
-    p.T          = (int) T;
-    p.tail_from  = (int) tail_from;
-    p.n_dst      = (int) n_dst;
-    plan.x       = x;
-    plan.silu    = silu;
-    plan.dst     = dst;
-    plan.conv    = conv;
-    std::copy(skip, skip + 5, plan.skip);
-    const int i_skip[] = { i_win, i_cat, i_cpy, i_cont, i_conv + 1, i_conv };
+    p.hist       = (const float *) root->data + m.hist_offs/sizeof(float);
+    p.row_ids    = (const int32_t *) m.ids->data;
+    p.row_stride = m.row_stride;
+    p.cols       = (const int32_t *) m.cols->data;
+    p.w          = (const float *) m.kern->data;
+    p.C          = (int) m.C;
+    p.T          = (int) m.T;
+    p.tail_from  = (int) m.tail_from;
+    p.n_dst      = (int) m.n_dst;
+    plan.x       = m.x;
+    plan.silu    = m.silu;
+    plan.dst     = m.dst;
+    plan.conv    = m.conv;
+    std::copy(skip, skip + 4, plan.skip);
+    plan.skip[4] = m.silu;
+    const int i_skip[] = { m.i_win, m.i_cat, m.i_cpy, m.i_cont, m.i_conv + 1, m.i_conv };
     std::copy(std::begin(i_skip), std::end(i_skip), plan.i_skip);
     return nullptr;
 }
 
 static bool ggml_cuda_try_verify_conv_replay(const ggml_cgraph * cgraph, const int i) {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_VERIFY_CONV_REPLAY"); return e == nullptr || atoi(e) != 0; }();
     static const bool dbg = getenv("GGML_CUDA_CONV_DEBUG") != nullptr;
-    if (!enabled || g_verify_conv_replay.conv != nullptr) {
+    static std::atomic<int> n_told{0};
+    if (!ggml_cuda_verify_conv_replay_enabled() || g_verify_conv_replay.conv != nullptr) {
         return false;
     }
     ggml_cuda_verify_conv_replay_plan plan;
     bool candidate = false;
     const char * why = ggml_cuda_verify_conv_replay_match(cgraph, i, &candidate, plan);
     if (why != nullptr) {
-        static thread_local std::unordered_set<const char *> told;
-        if (dbg && candidate && told.insert(why).second) {
-            fprintf(stderr, "VERIFY_CONV_REPLAY declined at node %d (%s): %s\n", i, cgraph->nodes[i]->name, why);
+        if (dbg && candidate && n_told.fetch_add(1) < 200) {
+            fprintf(stderr, "VERIFY_CONV_REPLAY declined n_nodes=%d node=%d (%s): %s\n", cgraph->n_nodes, i, cgraph->nodes[i]->name, why);
         }
         return false;
     }
-    static thread_local bool told_taken = false;
-    if (dbg && !told_taken) {
-        fprintf(stderr, "VERIFY_CONV_REPLAY C=%d T=%d tail_from=%d n_dst=%d\n", plan.p.C, plan.p.T, plan.p.tail_from, plan.p.n_dst);
-        told_taken = true;
+    if (dbg && !g_verify_conv_replay_told) {
+        fprintf(stderr, "VERIFY_CONV_REPLAY n_nodes=%d node=%d C=%d T=%d tail_from=%d n_dst=%d\n", cgraph->n_nodes, i,
+            plan.p.C, plan.p.T, plan.p.tail_from, plan.p.n_dst);
+        g_verify_conv_replay_told = true;
     }
     g_verify_conv_replay = plan;
     g_precomputed_nodes.insert(std::begin(plan.skip), std::end(plan.skip));
@@ -10552,6 +10587,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             g_precomputed_nodes.clear();
             g_verify_conv_plan.qkv = nullptr;
             g_verify_conv_replay.conv = nullptr;
+            g_verify_conv_replay_told = false;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -11758,6 +11794,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
 
+            // the replay verify conv reads x at the SSM_CONV node and writes the SILU output there
+            if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS && ggml_cuda_verify_conv_replay_enabled()) {
+                ggml_cuda_verify_conv_replay_pattern rm;
+                bool candidate = false;
+                if (ggml_cuda_verify_conv_replay_pattern_at(cgraph, i, &candidate, rm) == nullptr) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_view_root(rm.x)),
+                        const_cast<ggml_tensor *>(rm.silu));
+                }
+            }
             if (cgraph->nodes[i]->op == GGML_OP_CONCAT) {
                 ggml_cuda_ple_conv_match pm;
                 if (ggml_cuda_ple_conv_match_at_concat(cgraph, i, pm)) {
