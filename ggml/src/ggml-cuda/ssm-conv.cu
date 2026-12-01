@@ -59,13 +59,13 @@ static __global__ void k_gdn_conv_replay(const ggml_cuda_gdn_conv_replay_params 
         return;
     }
     const float * row = p.hist + p.row_ids[0]*p.row_stride + c;
-    float win[d_conv - 1];
-#pragma unroll
-    for (int j = 0; j < d_conv - 1; ++j) {
-        win[j] = row[(int64_t) p.cols[j]*p.C];
-    }
+    // an array indexed by x_at's run-time j spills to scratch
+    static_assert(d_conv == 4, "the window is three scalars");
+    const float s0 = row[(int64_t) p.cols[0]*p.C];
+    const float s1 = row[(int64_t) p.cols[1]*p.C];
+    const float s2 = row[(int64_t) p.cols[2]*p.C];
     const auto x_at = [&](const int64_t j) {
-        return j < d_conv - 1 ? win[j] : p.x[(j - (d_conv - 1))*p.C + c];
+        return j == 0 ? s0 : j == 1 ? s1 : j == 2 ? s2 : p.x[(j - (d_conv - 1))*p.C + c];
     };
     mk_ssm_conv_channel<true, d_conv>(p.w + c*d_conv, 0.0f, p.T, x_at,
         [&](const int64_t i, const float v) { p.y[i*p.C + c] = v; });
