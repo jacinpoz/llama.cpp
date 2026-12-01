@@ -50,6 +50,36 @@ void ggml_cuda_gdn_conv(const mk_gdn_conv_params & p, cudaStream_t stream) {
     ggml_cuda_kernel_launch(k_gdn_conv, launch_params, p);
 }
 
+// Each thread reads its channel's window before it stores any column, and the history and dst rows share the
+// channel-minor layout, so dst may be the history row itself.
+static __global__ void k_gdn_conv_replay(const ggml_cuda_gdn_conv_replay_params p) {
+    constexpr int d_conv = mk_gdn_conv<1>::d_conv;
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= p.C) {
+        return;
+    }
+    const float * row = p.hist + p.row_ids[0]*p.row_stride + c;
+    float win[d_conv - 1];
+#pragma unroll
+    for (int j = 0; j < d_conv - 1; ++j) {
+        win[j] = row[(int64_t) p.cols[j]*p.C];
+    }
+    const auto x_at = [&](const int64_t j) {
+        return j < d_conv - 1 ? win[j] : p.x[(j - (d_conv - 1))*p.C + c];
+    };
+    mk_ssm_conv_channel<true, d_conv>(p.w + c*d_conv, 0.0f, p.T, x_at,
+        [&](const int64_t i, const float v) { p.y[i*p.C + c] = v; });
+    for (int k = 0; k < p.n_dst; ++k) {
+        p.dst[(int64_t) k*p.C + c] = x_at(p.tail_from + k);
+    }
+}
+
+void ggml_cuda_gdn_conv_replay(const ggml_cuda_gdn_conv_replay_params & p, cudaStream_t stream) {
+    constexpr int threads = 256;
+    k_gdn_conv_replay<<<(p.C + threads - 1)/threads, threads, 0, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Path F: the conv op and the independent GDN gate projections in one launch. Blocks [0, nbc) run two 128-thread
 // conv tiles each, the rest one gates tile each; every op keeps its own arithmetic.
 static __global__ void __launch_bounds__(256, 1) k_gdn_conv_gates(

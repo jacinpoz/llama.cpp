@@ -4438,6 +4438,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
+        // never reused either: a backend may skip the window gather and read these columns later
+        ggml_set_output(inp->rep_cols);
         ggml_set_name(inp->rep_cols, "rs_rep_cols");
 
         const auto win = [&](int64_t n) {
